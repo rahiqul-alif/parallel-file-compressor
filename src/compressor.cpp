@@ -2,10 +2,10 @@
 #include <compressapi.h>
 #include <cstdio>
 #include <cstring>
-#include <vector>
 
 #include "compressor.h"
 #include "format.h"
+#include "pipeline.h"
 
 namespace {
 
@@ -19,13 +19,23 @@ bool Invalid(const char* what) {
     return false;
 }
 
+struct CrcTable {
+    uint32_t value[256];
+    CrcTable() {
+        for (uint32_t n = 0; n < 256; n++) {
+            uint32_t c = n;
+            for (int bit = 0; bit < 8; bit++)
+                c = (c & 1u) ? (c >> 1) ^ 0xEDB88320u : c >> 1;
+            value[n] = c;
+        }
+    }
+};
+const CrcTable crcTable;
+
 uint32_t Crc32(const uint8_t* data, size_t size) {
     uint32_t crc = 0xFFFFFFFFu;
-    for (size_t i = 0; i < size; i++) {
-        crc ^= data[i];
-        for (int bit = 0; bit < 8; bit++)
-            crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
-    }
+    for (size_t i = 0; i < size; i++)
+        crc = (crc >> 8) ^ crcTable.value[(crc ^ data[i]) & 0xFFu];
     return ~crc;
 }
 
@@ -60,110 +70,164 @@ double Now() {
     return static_cast<double>(count.QuadPart) / static_cast<double>(frequency.QuadPart);
 }
 
-bool CompressStream(HANDLE in, HANDLE out, uint64_t total, Stats& stats) {
-    COMPRESSOR_HANDLE compressor = nullptr;
-    if (!CreateCompressor(COMPRESS_ALGORITHM_XPRESS_HUFF, nullptr, &compressor))
-        return Fail("CreateCompressor failed");
+DWORD BlockSizeFor(uint64_t remaining) {
+    return remaining < ALIFZ_BLOCK_SIZE ? static_cast<DWORD>(remaining) : ALIFZ_BLOCK_SIZE;
+}
 
+uint64_t BlockCount(uint64_t bytes) {
+    return bytes / ALIFZ_BLOCK_SIZE + (bytes % ALIFZ_BLOCK_SIZE ? 1 : 0);
+}
+
+class CompressStage : public Stage {
+public:
+    CompressStage(HANDLE in, HANDLE out, uint64_t total, Stats& stats)
+        : in_(in), out_(out), remaining_(total), stats_(stats) {}
+
+    bool Read(Job& job) override {
+        DWORD size = BlockSizeFor(remaining_);
+        if (!ReadExact(in_, job.input.data(), size)) return false;
+        job.header = {};
+        job.header.originalSize = size;
+        remaining_ -= size;
+        return true;
+    }
+
+    void* OpenCodec() override {
+        COMPRESSOR_HANDLE codec = nullptr;
+        if (!CreateCompressor(COMPRESS_ALGORITHM_XPRESS_HUFF, nullptr, &codec)) {
+            Fail("CreateCompressor failed");
+            return nullptr;
+        }
+        return codec;
+    }
+
+    void CloseCodec(void* codec) override {
+        CloseCompressor(static_cast<COMPRESSOR_HANDLE>(codec));
+    }
+
+    bool Process(Job& job, void* codec) override {
+        DWORD size = job.header.originalSize;
+        job.header.crc = Crc32(job.input.data(), size);
+        job.header.storedSize = size;
+        job.header.type = BLOCK_STORED;
+        job.useOutput = false;
+
+        SIZE_T packed = 0;
+        if (Compress(static_cast<COMPRESSOR_HANDLE>(codec), job.input.data(), size,
+                     job.output.data(), size, &packed)) {
+            if (packed < size) {
+                job.header.storedSize = static_cast<uint32_t>(packed);
+                job.header.type = BLOCK_COMPRESSED;
+                job.useOutput = true;
+            }
+        } else if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+            return Fail("Compress failed");
+        }
+        return true;
+    }
+
+    bool Write(Job& job) override {
+        const uint8_t* data = job.useOutput ? job.output.data() : job.input.data();
+        if (!WriteExact(out_, &job.header, sizeof(job.header))) return false;
+        if (!WriteExact(out_, data, job.header.storedSize)) return false;
+        stats_.outputBytes += sizeof(job.header) + job.header.storedSize;
+        return true;
+    }
+
+private:
+    HANDLE   in_;
+    HANDLE   out_;
+    uint64_t remaining_;
+    Stats&   stats_;
+};
+
+class DecompressStage : public Stage {
+public:
+    DecompressStage(HANDLE in, HANDLE out, uint64_t total, Stats& stats)
+        : in_(in), out_(out), remaining_(total), stats_(stats) {}
+
+    bool Read(Job& job) override {
+        BlockHeader& h = job.header;
+        if (!ReadExact(in_, &h, sizeof(h))) return false;
+        bool sane = h.originalSize == BlockSizeFor(remaining_) &&
+                    h.storedSize > 0 && h.storedSize <= h.originalSize &&
+                    (h.type == BLOCK_COMPRESSED ||
+                     (h.type == BLOCK_STORED && h.storedSize == h.originalSize));
+        if (!sane) return Invalid("Corrupted block header");
+        remaining_ -= h.originalSize;
+        return ReadExact(in_, job.input.data(), h.storedSize);
+    }
+
+    void* OpenCodec() override {
+        DECOMPRESSOR_HANDLE codec = nullptr;
+        if (!CreateDecompressor(COMPRESS_ALGORITHM_XPRESS_HUFF, nullptr, &codec)) {
+            Fail("CreateDecompressor failed");
+            return nullptr;
+        }
+        return codec;
+    }
+
+    void CloseCodec(void* codec) override {
+        CloseDecompressor(static_cast<DECOMPRESSOR_HANDLE>(codec));
+    }
+
+    bool Process(Job& job, void* codec) override {
+        const BlockHeader& h = job.header;
+        job.useOutput = h.type == BLOCK_COMPRESSED;
+        if (job.useOutput) {
+            SIZE_T size = 0;
+            if (!Decompress(static_cast<DECOMPRESSOR_HANDLE>(codec), job.input.data(),
+                            h.storedSize, job.output.data(), h.originalSize, &size))
+                return Fail("Decompress failed");
+            if (size != h.originalSize) return Invalid("Wrong block size");
+        }
+        const uint8_t* data = job.useOutput ? job.output.data() : job.input.data();
+        if (Crc32(data, h.originalSize) != h.crc)
+            return Invalid("Checksum mismatch: file is corrupted");
+        return true;
+    }
+
+    bool Write(Job& job) override {
+        const uint8_t* data = job.useOutput ? job.output.data() : job.input.data();
+        if (!WriteExact(out_, data, job.header.originalSize)) return false;
+        stats_.outputBytes += job.header.originalSize;
+        return true;
+    }
+
+private:
+    HANDLE   in_;
+    HANDLE   out_;
+    uint64_t remaining_;
+    Stats&   stats_;
+};
+
+bool CompressStream(HANDLE in, HANDLE out, unsigned threads, Stats& stats) {
     FileHeader header = {};
     memcpy(header.magic, ALIFZ_MAGIC, 4);
     header.version      = ALIFZ_VERSION;
     header.blockSize    = ALIFZ_BLOCK_SIZE;
-    header.originalSize = total;
-
-    bool ok = WriteExact(out, &header, sizeof(header));
+    header.originalSize = stats.inputBytes;
+    if (!WriteExact(out, &header, sizeof(header))) return false;
     stats.outputBytes = sizeof(header);
 
-    std::vector<uint8_t> input(ALIFZ_BLOCK_SIZE), packed(ALIFZ_BLOCK_SIZE);
-    uint64_t remaining = total;
-
-    while (ok && remaining > 0) {
-        DWORD size = remaining < ALIFZ_BLOCK_SIZE ? static_cast<DWORD>(remaining) : ALIFZ_BLOCK_SIZE;
-        if (!ReadExact(in, input.data(), size)) { ok = false; break; }
-
-        SIZE_T packedSize = 0;
-        BlockHeader block = {};
-        block.originalSize = size;
-        block.crc = Crc32(input.data(), size);
-
-        const uint8_t* data = input.data();
-        block.storedSize = size;
-        block.type = BLOCK_STORED;
-
-        if (Compress(compressor, input.data(), size, packed.data(), size, &packedSize)) {
-            if (packedSize < size) {
-                data = packed.data();
-                block.storedSize = static_cast<uint32_t>(packedSize);
-                block.type = BLOCK_COMPRESSED;
-            }
-        } else if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
-            ok = Fail("Compress failed");
-            break;
-        }
-
-        ok = WriteExact(out, &block, sizeof(block)) && WriteExact(out, data, block.storedSize);
-        stats.outputBytes += sizeof(block) + block.storedSize;
-        remaining -= size;
-    }
-
-    CloseCompressor(compressor);
-    return ok;
+    CompressStage stage(in, out, header.originalSize, stats);
+    return RunPipeline(stage, BlockCount(header.originalSize), threads);
 }
 
-bool DecompressStream(HANDLE in, HANDLE out, uint64_t archiveSize, Stats& stats) {
+bool DecompressStream(HANDLE in, HANDLE out, unsigned threads, Stats& stats) {
     FileHeader header = {};
-    if (archiveSize < sizeof(header) || !ReadExact(in, &header, sizeof(header)))
+    if (stats.inputBytes < sizeof(header) || !ReadExact(in, &header, sizeof(header)))
         return Invalid("Not a .alifz file");
     if (memcmp(header.magic, ALIFZ_MAGIC, 4) != 0) return Invalid("Not a .alifz file");
     if (header.version != ALIFZ_VERSION) return Invalid("Unsupported .alifz version");
     if (header.blockSize != ALIFZ_BLOCK_SIZE) return Invalid("Corrupted header");
 
-    DECOMPRESSOR_HANDLE decompressor = nullptr;
-    if (!CreateDecompressor(COMPRESS_ALGORITHM_XPRESS_HUFF, nullptr, &decompressor))
-        return Fail("CreateDecompressor failed");
-
-    std::vector<uint8_t> packed(ALIFZ_BLOCK_SIZE), output(ALIFZ_BLOCK_SIZE);
-    uint64_t remaining = header.originalSize;
-    bool ok = true;
-
-    while (ok && remaining > 0) {
-        BlockHeader block = {};
-        if (!ReadExact(in, &block, sizeof(block))) { ok = false; break; }
-
-        bool sane = block.originalSize > 0 && block.originalSize <= ALIFZ_BLOCK_SIZE &&
-                    block.originalSize <= remaining && block.storedSize > 0 &&
-                    block.storedSize <= block.originalSize &&
-                    (block.type == BLOCK_COMPRESSED ||
-                     (block.type == BLOCK_STORED && block.storedSize == block.originalSize));
-        if (!sane) { ok = Invalid("Corrupted block header"); break; }
-        if (!ReadExact(in, packed.data(), block.storedSize)) { ok = false; break; }
-
-        const uint8_t* data = packed.data();
-        if (block.type == BLOCK_COMPRESSED) {
-            SIZE_T size = 0;
-            if (!Decompress(decompressor, packed.data(), block.storedSize,
-                            output.data(), block.originalSize, &size)) {
-                ok = Fail("Decompress failed");
-                break;
-            }
-            if (size != block.originalSize) { ok = Invalid("Wrong block size"); break; }
-            data = output.data();
-        }
-
-        if (Crc32(data, block.originalSize) != block.crc) {
-            ok = Invalid("Checksum mismatch: file is corrupted");
-            break;
-        }
-        ok = WriteExact(out, data, block.originalSize);
-        stats.outputBytes += block.originalSize;
-        remaining -= block.originalSize;
-    }
-
-    CloseDecompressor(decompressor);
-    return ok;
+    DecompressStage stage(in, out, header.originalSize, stats);
+    return RunPipeline(stage, BlockCount(header.originalSize), threads);
 }
 
-bool Run(const wchar_t* inputPath, const wchar_t* outputPath, Stats& stats, bool compress) {
+bool Run(const wchar_t* inputPath, const wchar_t* outputPath, unsigned threads,
+         Stats& stats, bool compress) {
     double start = Now();
 
     HANDLE in = CreateFileW(inputPath, GENERIC_READ, FILE_SHARE_READ, nullptr,
@@ -187,8 +251,8 @@ bool Run(const wchar_t* inputPath, const wchar_t* outputPath, Stats& stats, bool
         return false;
     }
 
-    bool ok = compress ? CompressStream(in, out, stats.inputBytes, stats)
-                       : DecompressStream(in, out, stats.inputBytes, stats);
+    bool ok = compress ? CompressStream(in, out, threads, stats)
+                       : DecompressStream(in, out, threads, stats);
 
     CloseHandle(in);
     CloseHandle(out);
@@ -200,10 +264,19 @@ bool Run(const wchar_t* inputPath, const wchar_t* outputPath, Stats& stats, bool
 
 }  // namespace
 
-bool CompressFile(const wchar_t* inputPath, const wchar_t* outputPath, Stats& stats) {
-    return Run(inputPath, outputPath, stats, true);
+unsigned DefaultThreads() {
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    unsigned count = info.dwNumberOfProcessors;
+    return count > MAX_THREADS ? MAX_THREADS : count;
 }
 
-bool DecompressFile(const wchar_t* inputPath, const wchar_t* outputPath, Stats& stats) {
-    return Run(inputPath, outputPath, stats, false);
+bool CompressFile(const wchar_t* inputPath, const wchar_t* outputPath,
+                  unsigned threads, Stats& stats) {
+    return Run(inputPath, outputPath, threads, stats, true);
+}
+
+bool DecompressFile(const wchar_t* inputPath, const wchar_t* outputPath,
+                    unsigned threads, Stats& stats) {
+    return Run(inputPath, outputPath, threads, stats, false);
 }
