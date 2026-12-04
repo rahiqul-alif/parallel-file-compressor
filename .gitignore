@@ -1,0 +1,9 @@
+*.exe
+*.obj
+*.o
+*.pdb
+*.ilk
+build/
+test_data/
+*.alifz
+.vscode/
