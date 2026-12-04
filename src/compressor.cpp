@@ -1,67 +1,16 @@
 #include <windows.h>
 #include <compressapi.h>
-#include <cstdio>
 #include <cstring>
+#include <string>
+#include <vector>
 
+#include "archive.h"
 #include "compressor.h"
 #include "format.h"
+#include "io.h"
 #include "pipeline.h"
 
 namespace {
-
-bool Fail(const char* what) {
-    fprintf(stderr, "ERROR: %s (Windows code %lu)\n", what, GetLastError());
-    return false;
-}
-
-bool Invalid(const char* what) {
-    fprintf(stderr, "ERROR: %s\n", what);
-    return false;
-}
-
-struct CrcTable {
-    uint32_t value[256];
-    CrcTable() {
-        for (uint32_t n = 0; n < 256; n++) {
-            uint32_t c = n;
-            for (int bit = 0; bit < 8; bit++)
-                c = (c & 1u) ? (c >> 1) ^ 0xEDB88320u : c >> 1;
-            value[n] = c;
-        }
-    }
-};
-const CrcTable crcTable;
-
-uint32_t Crc32(const uint8_t* data, size_t size) {
-    uint32_t crc = 0xFFFFFFFFu;
-    for (size_t i = 0; i < size; i++)
-        crc = (crc >> 8) ^ crcTable.value[(crc ^ data[i]) & 0xFFu];
-    return ~crc;
-}
-
-bool ReadExact(HANDLE file, void* buffer, DWORD size) {
-    uint8_t* p = static_cast<uint8_t*>(buffer);
-    while (size > 0) {
-        DWORD done = 0;
-        if (!ReadFile(file, p, size, &done, nullptr)) return Fail("ReadFile failed");
-        if (done == 0) return Invalid("Unexpected end of file");
-        p += done;
-        size -= done;
-    }
-    return true;
-}
-
-bool WriteExact(HANDLE file, const void* buffer, DWORD size) {
-    const uint8_t* p = static_cast<const uint8_t*>(buffer);
-    while (size > 0) {
-        DWORD done = 0;
-        if (!WriteFile(file, p, size, &done, nullptr) || done == 0)
-            return Fail("WriteFile failed");
-        p += done;
-        size -= done;
-    }
-    return true;
-}
 
 double Now() {
     LARGE_INTEGER count, frequency;
@@ -80,12 +29,12 @@ uint64_t BlockCount(uint64_t bytes) {
 
 class CompressStage : public Stage {
 public:
-    CompressStage(HANDLE in, HANDLE out, uint64_t total, Stats& stats)
-        : in_(in), out_(out), remaining_(total), stats_(stats) {}
+    CompressStage(FileSource& source, HANDLE out, uint64_t total, Stats& stats)
+        : source_(source), out_(out), remaining_(total), stats_(stats) {}
 
     bool Read(Job& job) override {
         DWORD size = BlockSizeFor(remaining_);
-        if (!ReadExact(in_, job.input.data(), size)) return false;
+        if (!source_.Read(job.input.data(), size)) return false;
         job.header = {};
         job.header.originalSize = size;
         remaining_ -= size;
@@ -135,16 +84,16 @@ public:
     }
 
 private:
-    HANDLE   in_;
-    HANDLE   out_;
-    uint64_t remaining_;
-    Stats&   stats_;
+    FileSource& source_;
+    HANDLE      out_;
+    uint64_t    remaining_;
+    Stats&      stats_;
 };
 
 class DecompressStage : public Stage {
 public:
-    DecompressStage(HANDLE in, HANDLE out, uint64_t total, Stats& stats)
-        : in_(in), out_(out), remaining_(total), stats_(stats) {}
+    DecompressStage(HANDLE in, FileSink& sink, uint64_t total, Stats& stats)
+        : in_(in), sink_(sink), remaining_(total), stats_(stats) {}
 
     bool Read(Job& job) override {
         BlockHeader& h = job.header;
@@ -189,76 +138,95 @@ public:
 
     bool Write(Job& job) override {
         const uint8_t* data = job.useOutput ? job.output.data() : job.input.data();
-        if (!WriteExact(out_, data, job.header.originalSize)) return false;
+        if (!sink_.Write(data, job.header.originalSize)) return false;
         stats_.outputBytes += job.header.originalSize;
         return true;
     }
 
 private:
-    HANDLE   in_;
-    HANDLE   out_;
-    uint64_t remaining_;
-    Stats&   stats_;
+    HANDLE    in_;
+    FileSink& sink_;
+    uint64_t  remaining_;
+    Stats&    stats_;
 };
 
-bool CompressStream(HANDLE in, HANDLE out, unsigned threads, Stats& stats) {
+void CountEntries(const std::vector<Entry>& entries, Stats& stats) {
+    for (const Entry& entry : entries) {
+        if (entry.isFolder) stats.folders++;
+        else stats.files++;
+    }
+}
+
+bool Pack(const std::wstring& input, const std::wstring& output, unsigned threads, Stats& stats) {
+    // Scan first, so the new archive is never included in itself
+    uint32_t kind = ARCHIVE_FILE;
+    std::vector<Entry> entries;
+    uint64_t total = 0;
+    if (!ScanInput(input, kind, entries, total)) return false;
+    CountEntries(entries, stats);
+    stats.inputBytes = total;
+
+    // CREATE_NEW never overwrites an existing file
+    HANDLE out = CreateFileW(output.c_str(), GENERIC_WRITE, 0, nullptr,
+                             CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (out == INVALID_HANDLE_VALUE)
+        return FailPath("Cannot create archive (does it already exist?)", output);
+
     FileHeader header = {};
     memcpy(header.magic, ALIFZ_MAGIC, 4);
     header.version      = ALIFZ_VERSION;
     header.blockSize    = ALIFZ_BLOCK_SIZE;
-    header.originalSize = stats.inputBytes;
-    if (!WriteExact(out, &header, sizeof(header))) return false;
-    stats.outputBytes = sizeof(header);
+    header.kind         = kind;
+    header.originalSize = total;
 
-    CompressStage stage(in, out, header.originalSize, stats);
-    return RunPipeline(stage, BlockCount(header.originalSize), threads);
+    uint64_t tableSize = 0;
+    bool ok = WriteExact(out, &header, sizeof(header)) && WriteTable(out, entries, tableSize);
+    if (ok) {
+        stats.outputBytes = sizeof(header) + tableSize;
+        FileSource source(input, kind, entries);
+        CompressStage stage(source, out, total, stats);
+        ok = RunPipeline(stage, BlockCount(total), threads);
+    }
+    CloseHandle(out);
+    if (!ok) DeleteFileW(output.c_str());   // do not leave a broken archive
+    return ok;
 }
 
-bool DecompressStream(HANDLE in, HANDLE out, unsigned threads, Stats& stats) {
+bool UnpackFrom(HANDLE in, const std::wstring& output, unsigned threads, Stats& stats) {
     FileHeader header = {};
     if (stats.inputBytes < sizeof(header) || !ReadExact(in, &header, sizeof(header)))
         return Invalid("Not a .alifz file");
     if (memcmp(header.magic, ALIFZ_MAGIC, 4) != 0) return Invalid("Not a .alifz file");
     if (header.version != ALIFZ_VERSION) return Invalid("Unsupported .alifz version");
-    if (header.blockSize != ALIFZ_BLOCK_SIZE) return Invalid("Corrupted header");
+    if (header.blockSize != ALIFZ_BLOCK_SIZE || header.kind > ARCHIVE_FOLDER)
+        return Invalid("Corrupted header");
 
-    DecompressStage stage(in, out, header.originalSize, stats);
-    return RunPipeline(stage, BlockCount(header.originalSize), threads);
+    std::vector<Entry> entries;
+    if (!ReadTable(in, header, entries)) return false;
+    CountEntries(entries, stats);
+
+    FileSink sink(output, header.kind, entries);
+    DecompressStage stage(in, sink, header.originalSize, stats);
+    bool ok = sink.Begin() &&
+              RunPipeline(stage, BlockCount(header.originalSize), threads) &&
+              sink.Finish();
+    if (!ok) sink.Discard();
+    return ok;
 }
 
-bool Run(const wchar_t* inputPath, const wchar_t* outputPath, unsigned threads,
-         Stats& stats, bool compress) {
-    double start = Now();
-
-    HANDLE in = CreateFileW(inputPath, GENERIC_READ, FILE_SHARE_READ, nullptr,
+bool Unpack(const std::wstring& input, const std::wstring& output, unsigned threads, Stats& stats) {
+    HANDLE in = CreateFileW(input.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                             OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (in == INVALID_HANDLE_VALUE) return Fail("Cannot open input file");
-
+    if (in == INVALID_HANDLE_VALUE) return FailPath("Cannot open archive", input);
     LARGE_INTEGER size;
-    if (!GetFileSizeEx(in, &size)) {
+    bool ok = GetFileSizeEx(in, &size) != 0;
+    if (!ok) {
         Fail("GetFileSizeEx failed");
-        CloseHandle(in);
-        return false;
+    } else {
+        stats.inputBytes = static_cast<uint64_t>(size.QuadPart);
+        ok = UnpackFrom(in, output, threads, stats);
     }
-    stats.inputBytes = static_cast<uint64_t>(size.QuadPart);
-
-    // CREATE_NEW never overwrites an existing file
-    HANDLE out = CreateFileW(outputPath, GENERIC_WRITE, 0, nullptr,
-                             CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (out == INVALID_HANDLE_VALUE) {
-        Fail("Cannot create output file (does it already exist?)");
-        CloseHandle(in);
-        return false;
-    }
-
-    bool ok = compress ? CompressStream(in, out, threads, stats)
-                       : DecompressStream(in, out, threads, stats);
-
     CloseHandle(in);
-    CloseHandle(out);
-    if (!ok) DeleteFileW(outputPath);   // do not leave a broken file
-
-    stats.seconds = Now() - start;
     return ok;
 }
 
@@ -271,12 +239,18 @@ unsigned DefaultThreads() {
     return count > MAX_THREADS ? MAX_THREADS : count;
 }
 
-bool CompressFile(const wchar_t* inputPath, const wchar_t* outputPath,
-                  unsigned threads, Stats& stats) {
-    return Run(inputPath, outputPath, threads, stats, true);
+bool PackPath(const wchar_t* inputPath, const wchar_t* outputPath,
+              unsigned threads, Stats& stats) {
+    double start = Now();
+    bool ok = Pack(LongPath(inputPath), LongPath(outputPath), threads, stats);
+    stats.seconds = Now() - start;
+    return ok;
 }
 
-bool DecompressFile(const wchar_t* inputPath, const wchar_t* outputPath,
-                    unsigned threads, Stats& stats) {
-    return Run(inputPath, outputPath, threads, stats, false);
+bool UnpackPath(const wchar_t* inputPath, const wchar_t* outputPath,
+                unsigned threads, Stats& stats) {
+    double start = Now();
+    bool ok = Unpack(LongPath(inputPath), LongPath(outputPath), threads, stats);
+    stats.seconds = Now() - start;
+    return ok;
 }

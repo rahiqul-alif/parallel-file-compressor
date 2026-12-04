@@ -5,8 +5,8 @@
 
 static int Usage() {
     printf("Usage:\n");
-    printf("  alifz c <input file> <output.alifz> [-t N]   compress\n");
-    printf("  alifz d <input.alifz> <output file> [-t N]   decompress\n");
+    printf("  alifz c <file or folder> <output.alifz> [-t N]   compress\n");
+    printf("  alifz d <input.alifz> <new file or folder> [-t N]   decompress\n");
     printf("  N = worker threads, 1 to %u\n", MAX_THREADS);
     return 2;
 }
@@ -26,12 +26,14 @@ int wmain(int argc, wchar_t* argv[]) {
 
     bool compress = wcscmp(argv[1], L"c") == 0;
     Stats stats;
-    bool ok = compress ? CompressFile(argv[2], argv[3], threads, stats)
-                       : DecompressFile(argv[2], argv[3], threads, stats);
+    bool ok = compress ? PackPath(argv[2], argv[3], threads, stats)
+                       : UnpackPath(argv[2], argv[3], threads, stats);
     if (!ok) return 1;
 
     printf("%s OK\n", compress ? "COMPRESS" : "DECOMPRESS");
     printf("Threads: %u\n", threads);
+    printf("Files  : %llu\n", static_cast<unsigned long long>(stats.files));
+    printf("Folders: %llu\n", static_cast<unsigned long long>(stats.folders));
     printf("Input  : %llu bytes\n", static_cast<unsigned long long>(stats.inputBytes));
     printf("Output : %llu bytes\n", static_cast<unsigned long long>(stats.outputBytes));
     printf("Time   : %.3f seconds\n", stats.seconds);
