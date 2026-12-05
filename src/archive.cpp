@@ -169,7 +169,7 @@ bool ReadTable(HANDLE in, const FileHeader& file, std::vector<Entry>& entries) {
     }
     if (position != table.size() || total != file.originalSize)
         return Invalid("Corrupted file table");
-    if (file.kind == ARCHIVE_FILE && (entries.size() != 1 || entries[0].isFolder))
+    if (file.kind != ARCHIVE_FOLDER && (entries.size() != 1 || entries[0].isFolder))
         return Invalid("Corrupted file table");
     return true;
 }

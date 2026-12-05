@@ -12,6 +12,7 @@ const uint32_t ALIFZ_MAX_TABLE  = 64 * 1024 * 1024;
 
 const uint32_t ARCHIVE_FILE   = 0;
 const uint32_t ARCHIVE_FOLDER = 1;
+const uint32_t ARCHIVE_IMAGE  = 2;       // one BMP, filtered before compression
 
 const uint8_t  ENTRY_FILE   = 0;
 const uint8_t  ENTRY_FOLDER = 1;

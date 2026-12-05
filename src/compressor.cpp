@@ -7,6 +7,7 @@
 #include "archive.h"
 #include "compressor.h"
 #include "format.h"
+#include "image.h"
 #include "io.h"
 #include "pipeline.h"
 
@@ -29,6 +30,8 @@ uint64_t BlockCount(uint64_t bytes) {
 
 class CompressStage : public Stage {
 public:
+    const ImageInfo* image = nullptr;
+    uint64_t         position = 0;
     CompressStage(FileSource& source, HANDLE out, uint64_t total, Stats& stats)
         : source_(source), out_(out), remaining_(total), stats_(stats) {}
 
@@ -37,6 +40,8 @@ public:
         if (!source_.Read(job.input.data(), size)) return false;
         job.header = {};
         job.header.originalSize = size;
+        job.position = position;
+        position += size;
         remaining_ -= size;
         return true;
     }
@@ -57,6 +62,7 @@ public:
     bool Process(Job& job, void* codec) override {
         DWORD size = job.header.originalSize;
         job.header.crc = Crc32(job.input.data(), size);
+        if (image) FilterBlock(job.input.data(), size, job.position, *image, false);
         job.header.storedSize = size;
         job.header.type = BLOCK_STORED;
         job.useOutput = false;
@@ -93,6 +99,8 @@ private:
 
 class DecompressStage : public Stage {
 public:
+    const ImageInfo* image = nullptr;
+    uint64_t         position = 0;
     DecompressStage(HANDLE in, FileSink& sink, uint64_t total, Stats& stats)
         : in_(in), sink_(sink), remaining_(total), stats_(stats) {}
 
@@ -105,6 +113,8 @@ public:
                      (h.type == BLOCK_STORED && h.storedSize == h.originalSize));
         if (!sane) return Invalid("Corrupted block header");
         remaining_ -= h.originalSize;
+        job.position = position;
+        position += h.originalSize;
         return ReadExact(in_, job.input.data(), h.storedSize);
     }
 
@@ -131,7 +141,8 @@ public:
                 return Fail("Decompress failed");
             if (size != h.originalSize) return Invalid("Wrong block size");
         }
-        const uint8_t* data = job.useOutput ? job.output.data() : job.input.data();
+        uint8_t* data = job.useOutput ? job.output.data() : job.input.data();
+        if (image) FilterBlock(data, h.originalSize, job.position, *image, true);
         if (Crc32(data, h.originalSize) != h.crc)
             return Invalid("Checksum mismatch: file is corrupted");
         return true;
@@ -169,6 +180,11 @@ bool Pack(const std::wstring& input, const std::wstring& output, unsigned thread
     stats.inputBytes = total;
     if (stats.progress) stats.progress->total = total;
 
+    ImageInfo image = {};
+    bool isImage = IsImageOutput(output);
+    if (isImage && (kind != ARCHIVE_FILE || !LoadBmpInfo(input, total, image)))
+        return Invalid("Only uncompressed 24-bit or 32-bit BMP files can be saved as .alifp");
+
     // CREATE_NEW never overwrites an existing file
     HANDLE out = CreateFileW(output.c_str(), GENERIC_WRITE, 0, nullptr,
                              CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -179,15 +195,20 @@ bool Pack(const std::wstring& input, const std::wstring& output, unsigned thread
     memcpy(header.magic, ALIFZ_MAGIC, 4);
     header.version      = ALIFZ_VERSION;
     header.blockSize    = ALIFZ_BLOCK_SIZE;
-    header.kind         = kind;
+    header.kind         = isImage ? ARCHIVE_IMAGE : kind;
     header.originalSize = total;
 
     uint64_t tableSize = 0;
     bool ok = WriteExact(out, &header, sizeof(header)) && WriteTable(out, entries, tableSize);
+    if (ok && isImage) {
+        ok = WriteExact(out, &image, sizeof(image));
+        tableSize += sizeof(image);
+    }
     if (ok) {
         stats.outputBytes = sizeof(header) + tableSize;
         FileSource source(input, kind, entries);
         CompressStage stage(source, out, total, stats);
+        if (isImage) stage.image = &image;
         ok = RunPipeline(stage, BlockCount(total), threads, stats.progress);
     }
     CloseHandle(out);
@@ -201,16 +222,21 @@ bool UnpackFrom(HANDLE in, const std::wstring& output, unsigned threads, Stats& 
         return Invalid("Not a .alifz file");
     if (memcmp(header.magic, ALIFZ_MAGIC, 4) != 0) return Invalid("Not a .alifz file");
     if (header.version != ALIFZ_VERSION) return Invalid("Unsupported .alifz version");
-    if (header.blockSize != ALIFZ_BLOCK_SIZE || header.kind > ARCHIVE_FOLDER)
+    if (header.blockSize != ALIFZ_BLOCK_SIZE || header.kind > ARCHIVE_IMAGE)
         return Invalid("Corrupted header");
 
     std::vector<Entry> entries;
     if (!ReadTable(in, header, entries)) return false;
+    ImageInfo image = {};
+    if (header.kind == ARCHIVE_IMAGE &&
+        (!ReadExact(in, &image, sizeof(image)) || !ValidImage(image, header.originalSize)))
+        return Invalid("Corrupted image information");
     CountEntries(entries, stats);
 
     if (stats.progress) stats.progress->total = header.originalSize;
     FileSink sink(output, header.kind, entries);
     DecompressStage stage(in, sink, header.originalSize, stats);
+    if (header.kind == ARCHIVE_IMAGE) stage.image = &image;
     bool ok = sink.Begin() &&
               RunPipeline(stage, BlockCount(header.originalSize), threads, stats.progress) &&
               sink.Finish();

@@ -8,6 +8,7 @@
 // One block of work moving through the pipeline
 struct Job {
     BlockHeader          header = {};
+    uint64_t             position = 0;        // where the block starts in the data
     std::vector<uint8_t> input;
     std::vector<uint8_t> output;
     bool                 useOutput = false;   // which buffer holds the result
