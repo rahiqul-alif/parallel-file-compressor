@@ -21,7 +21,7 @@ enum ItemState { IDLE, WAITING, RUNNING, DONE, FAILED };
 
 const UINT     WM_BATCH_DONE = WM_APP + 1;
 const wchar_t* const TITLE    = L"Parallel File Compressor by Alif";
-const unsigned MAX_PARALLEL  = 4;          // items processed at the same time
+const unsigned MAX_PARALLEL  = 8;          // items processed at the same time
 
 const COLORREF BACK    = RGB(18, 20, 28);
 const COLORREF PANEL   = RGB(30, 34, 46);
@@ -43,6 +43,7 @@ struct Item {
     std::atomic<int>   state{IDLE};
     std::atomic<DWORD> coordinator{0};        // Windows thread ID
     unsigned           threads = 0;
+    unsigned           custom = 0;            // chosen threads, 0 = Auto
     bool               selected = false;
     bool               inBatch = false;
     bool               compressed = false;    // what the last run did
@@ -252,15 +253,18 @@ void StartBatch(bool compress) {
     viewed = 0;
     compressing = compress;
     unsigned parallel = batch.size() < MAX_PARALLEL ? static_cast<unsigned>(batch.size()) : MAX_PARALLEL;
-    if (parallel > threadCount) parallel = threadCount;
-    unsigned each = threadCount / parallel;
+    unsigned autos = 0;
+    for (Item* item : batch) autos += item->custom ? 0 : 1;
+    if (autos == batch.size() && parallel > threadCount) parallel = threadCount;
+    unsigned sharing = autos < parallel ? autos : parallel;
+    unsigned each = sharing && threadCount >= sharing ? threadCount / sharing : 1;
 
     for (auto& item : items) item->inBatch = false;
     for (Item* item : batch) {
         item->progress.Reset();
         item->stats = Stats();
         item->stats.progress = &item->progress;
-        item->threads = each;
+        item->threads = item->custom ? item->custom : each;
         item->coordinator = 0;
         item->inBatch = true;
         item->compressed = compress;
@@ -268,7 +272,11 @@ void StartBatch(bool compress) {
     }
     nextItem = 0;
     running = true;
-    message = compress ? L"Compressing..." : L"Decompressing...";
+    unsigned workers = 0;
+    for (unsigned i = 0; i < parallel; i++) workers += batch[i]->threads;
+    message = std::wstring(compress ? L"Compressing...  " : L"Decompressing...  ") +
+              std::to_wstring(parallel) + L" at once, " + std::to_wstring(workers) +
+              L" workers on " + std::to_wstring(DefaultThreads()) + L" processors";
     QueryPerformanceCounter(&startTime);
 
     activeCoordinators = parallel;
@@ -344,6 +352,44 @@ int ItemAt(int x, int y) {
     return row < area.visible && index < static_cast<int>(items.size()) ? index : -1;
 }
 
+// 1 = minus, 2 = value, 3 = plus, 0 = elsewhere
+int ControlAt(int x, int y) {
+    if (ItemAt(x, y) < 0) return 0;
+    RECT r;
+    GetClientRect(window, &r);
+    ListArea area = Area(r.bottom);
+    int inRow = (y - area.top) % area.row, from = x - (r.right - S(300));
+    if (inRow < S(6) || inRow >= S(28) || from < 0 || from >= S(126)) return 0;
+    return from < S(26) ? 1 : (from < S(100) ? 2 : 3);
+}
+
+void ChooseThreads(Item& item, int part) {
+    if (running) return;
+    if (part == 1 && item.custom > 0) item.custom--;
+    if (part == 3 && item.custom < MAX_THREADS) item.custom++;
+    if (part != 2) return;
+
+    HMENU menu = CreatePopupMenu();
+    for (unsigned n = 0; n <= MAX_THREADS; n++) {
+        UINT flags = MF_STRING;
+        if (n == item.custom) flags |= MF_CHECKED;
+        if (n == 17) flags |= MF_MENUBARBREAK;
+        std::wstring text = n ? std::to_wstring(n) : L"Auto";
+        AppendMenuW(menu, flags, n + 1, text.c_str());
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, 100, L"Use this for all files");
+    POINT point;
+    GetCursorPos(&point);
+    int choice = TrackPopupMenu(menu, TPM_RETURNCMD, point.x, point.y, 0, window, nullptr);
+    DestroyMenu(menu);
+
+    if (choice == 100)
+        for (auto& other : items) other->custom = item.custom;
+    else if (choice > 0)
+        item.custom = static_cast<unsigned>(choice - 1);
+}
+
 void Click(int x, int y) {
     SetFocus(window);
     int index = ItemAt(x, y);
@@ -354,6 +400,8 @@ void Click(int x, int y) {
         if (y >= area.top && y < area.bottom) SelectAll(false);
         return;
     }
+    int part = ControlAt(x, y);
+    if (part) { ChooseThreads(*items[index], part); return; }
     bool ctrl = GetKeyState(VK_CONTROL) < 0, shift = GetKeyState(VK_SHIFT) < 0;
     if (x >= r.right - S(60)) {                       // the cross removes one item
         if (running) return;
@@ -512,8 +560,16 @@ void Paint(HDC dc, int width, int height) {
                      std::to_wstring(item.threads) + L" worker(s)";
         }
 
-        Label(dc, S(58), y + S(6), width - S(290), S(22), item.path, TEXT);
-        Label(dc, width - S(220), y + S(6), S(150), S(22), status, color, DT_RIGHT);
+        Label(dc, S(58), y + S(6), width - S(366), S(22), item.path, TEXT);
+        int cx = width - S(300);
+        Fill(dc, cx, y + S(6), S(126), S(22), TRACK);
+        Label(dc, cx, y + S(6), S(26), S(22), L"-", running ? MUTED : TEXT, DT_CENTER);
+        Label(dc, cx + S(26), y + S(6), S(74), S(22),
+              item.custom ? std::to_wstring(item.custom) + (item.custom == 1 ? L" thread" : L" threads")
+                          : std::wstring(L"Auto"),
+              item.custom ? ACCENT : MUTED, DT_CENTER);
+        Label(dc, cx + S(100), y + S(6), S(26), S(22), L"+", running ? MUTED : TEXT, DT_CENTER);
+        Label(dc, width - S(165), y + S(6), S(95), S(22), status, color, DT_RIGHT);
         DrawCross(dc, width - S(60), y + S(4), i == hover);
         Fill(dc, S(58), y + S(32), width - S(92), S(6), TRACK);
         Fill(dc, S(58), y + S(32), static_cast<int>((width - S(92)) * part), S(6),
@@ -707,8 +763,13 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         int index = ItemAt(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
         RECT r;
         GetClientRect(hwnd, &r);
-        if (index >= 0 && GET_X_LPARAM(lParam) >= S(62) && GET_X_LPARAM(lParam) < r.right - S(60))
+        int part = ControlAt(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+        if (part) {                       // a fast second click on - or +
+            ChooseThreads(*items[index], part);
+            Refresh();
+        } else if (index >= 0 && GET_X_LPARAM(lParam) >= S(62) && GET_X_LPARAM(lParam) < r.right - S(60)) {
             ShowInFolder(items[index]->path);
+        }
         return 0;
     }
     case WM_RBUTTONUP:
