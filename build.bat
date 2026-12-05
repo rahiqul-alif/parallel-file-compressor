@@ -17,3 +17,10 @@ if errorlevel 1 (
     exit /b 1
 )
 echo BUILD OK
+
+cl /nologo /EHsc /W4 /O2 /std:c++17 /DUNICODE /D_UNICODE /Iinclude src\gui.cpp src\compressor.cpp src\pipeline.cpp src\io.cpp src\archive.cpp Cabinet.lib user32.lib gdi32.lib ole32.lib shell32.lib dwmapi.lib uuid.lib /Fobuild\ /Febuild\alifz_gui.exe /link /SUBSYSTEM:WINDOWS
+if errorlevel 1 (
+    echo GUI BUILD FAILED
+    exit /b 1
+)
+echo GUI BUILD OK

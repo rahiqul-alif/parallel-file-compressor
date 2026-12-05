@@ -1,6 +1,7 @@
 #include <cstdio>
 #include <vector>
 
+#include "compressor.h"
 #include "io.h"
 
 namespace {
@@ -20,22 +21,42 @@ const CrcTable crcTable;
 
 }  // namespace
 
-bool Fail(const char* what) {
-    fprintf(stderr, "ERROR: %s (Windows code %lu)\n", what, GetLastError());
+namespace {
+
+SRWLOCK     errorLock = SRWLOCK_INIT;
+std::string errorText;
+
+bool Report(const std::string& text) {
+    AcquireSRWLockExclusive(&errorLock);
+    errorText = text;
+    ReleaseSRWLockExclusive(&errorLock);
+    fprintf(stderr, "ERROR: %s\n", text.c_str());
     return false;
+}
+
+}  // namespace
+
+std::string RecentError() {
+    AcquireSRWLockShared(&errorLock);
+    std::string copy = errorText;
+    ReleaseSRWLockShared(&errorLock);
+    return copy;
+}
+
+bool Fail(const char* what) {
+    DWORD code = GetLastError();
+    return Report(std::string(what) + " (Windows code " + std::to_string(code) + ")");
 }
 
 bool FailPath(const char* what, const std::wstring& path) {
     DWORD code = GetLastError();
     char text[2048] = {};
     WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, text, sizeof(text) - 1, nullptr, nullptr);
-    fprintf(stderr, "ERROR: %s: %s (Windows code %lu)\n", what, text, code);
-    return false;
+    return Report(std::string(what) + ": " + text + " (Windows code " + std::to_string(code) + ")");
 }
 
 bool Invalid(const char* what) {
-    fprintf(stderr, "ERROR: %s\n", what);
-    return false;
+    return Report(what);
 }
 
 uint32_t Crc32(const uint8_t* data, size_t size) {

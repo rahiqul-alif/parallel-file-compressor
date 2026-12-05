@@ -80,6 +80,7 @@ public:
         if (!WriteExact(out_, &job.header, sizeof(job.header))) return false;
         if (!WriteExact(out_, data, job.header.storedSize)) return false;
         stats_.outputBytes += sizeof(job.header) + job.header.storedSize;
+        if (stats_.progress) stats_.progress->done += job.header.originalSize;
         return true;
     }
 
@@ -140,6 +141,7 @@ public:
         const uint8_t* data = job.useOutput ? job.output.data() : job.input.data();
         if (!sink_.Write(data, job.header.originalSize)) return false;
         stats_.outputBytes += job.header.originalSize;
+        if (stats_.progress) stats_.progress->done += job.header.originalSize;
         return true;
     }
 
@@ -165,6 +167,7 @@ bool Pack(const std::wstring& input, const std::wstring& output, unsigned thread
     if (!ScanInput(input, kind, entries, total)) return false;
     CountEntries(entries, stats);
     stats.inputBytes = total;
+    if (stats.progress) stats.progress->total = total;
 
     // CREATE_NEW never overwrites an existing file
     HANDLE out = CreateFileW(output.c_str(), GENERIC_WRITE, 0, nullptr,
@@ -205,6 +208,7 @@ bool UnpackFrom(HANDLE in, const std::wstring& output, unsigned threads, Stats& 
     if (!ReadTable(in, header, entries)) return false;
     CountEntries(entries, stats);
 
+    if (stats.progress) stats.progress->total = header.originalSize;
     FileSink sink(output, header.kind, entries);
     DecompressStage stage(in, sink, header.originalSize, stats);
     bool ok = sink.Begin() &&

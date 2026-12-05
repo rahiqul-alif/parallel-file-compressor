@@ -2,7 +2,7 @@ Set-Location (Split-Path $PSScriptRoot -Parent)
 $exe = Join-Path (Get-Location) "build\alifz.exe"
 if (-not (Test-Path $exe)) { Write-Host "Build first: .\build.bat"; exit 1 }
 
-$dir = Join-Path (Get-Location) "test_data"
+$dir = Join-Path (Get-Location) "test_data\p1"
 Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory $dir | Out-Null
 $script:failed = 0
