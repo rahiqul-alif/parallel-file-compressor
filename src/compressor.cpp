@@ -188,7 +188,7 @@ bool Pack(const std::wstring& input, const std::wstring& output, unsigned thread
         stats.outputBytes = sizeof(header) + tableSize;
         FileSource source(input, kind, entries);
         CompressStage stage(source, out, total, stats);
-        ok = RunPipeline(stage, BlockCount(total), threads);
+        ok = RunPipeline(stage, BlockCount(total), threads, stats.progress);
     }
     CloseHandle(out);
     if (!ok) DeleteFileW(output.c_str());   // do not leave a broken archive
@@ -212,7 +212,7 @@ bool UnpackFrom(HANDLE in, const std::wstring& output, unsigned threads, Stats& 
     FileSink sink(output, header.kind, entries);
     DecompressStage stage(in, sink, header.originalSize, stats);
     bool ok = sink.Begin() &&
-              RunPipeline(stage, BlockCount(header.originalSize), threads) &&
+              RunPipeline(stage, BlockCount(header.originalSize), threads, stats.progress) &&
               sink.Finish();
     if (!ok) sink.Discard();
     return ok;

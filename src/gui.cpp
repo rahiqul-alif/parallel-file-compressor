@@ -10,11 +10,13 @@
 #include <vector>
 
 #include "compressor.h"
+#include "views.h"
 
 namespace {
 
 enum Id { ID_ADD_FILES = 100, ID_ADD_FOLDER, ID_REMOVE, ID_CLEAR, ID_FEWER, ID_MORE,
-          ID_COMPRESS, ID_DECOMPRESS, ID_SHOW, ID_SHOW_RESULT, ID_ADD_RESULT };
+          ID_COMPRESS, ID_DECOMPRESS, ID_SHOW, ID_SHOW_RESULT, ID_ADD_RESULT,
+          ID_TAB_FILES, ID_TAB_THREADS, ID_TAB_BENCH, ID_BENCH };
 enum ItemState { IDLE, WAITING, RUNNING, DONE, FAILED };
 
 const UINT     WM_BATCH_DONE = WM_APP + 1;
@@ -53,6 +55,9 @@ int    dpi = 96;
 int    scroll = 0;
 int    hover = -1;
 bool   overCross = false;                  // mouse is on a remove button
+int    tab = ID_TAB_FILES;
+unsigned viewed = 0;                       // item shown in the Threads tab
+const UINT WM_BENCH_UPDATE = WM_APP + 2;
 int    anchor = -1;                        // start of a Shift selection
 
 std::vector<std::unique_ptr<Item>> items;
@@ -205,6 +210,11 @@ void SetButton(int id, const std::wstring& text, bool enabled) {
     if ((IsWindowEnabled(button) != 0) != enabled) EnableWindow(button, enabled);
 }
 
+Item* BenchTarget() {
+    std::vector<Item*> list = Targets(true);
+    return list.empty() ? nullptr : list[0];
+}
+
 // Button labels and states follow the current selection
 void Refresh() {
     int selected = SelectedCount();
@@ -216,6 +226,8 @@ void Refresh() {
     SetButton(ID_MORE, L"+", !running && threadCount < MAX_THREADS);
     SetButton(ID_COMPRESS, L"Compress (" + std::to_wstring(pack) + L")", !running && pack > 0);
     SetButton(ID_DECOMPRESS, L"Decompress (" + std::to_wstring(unpack) + L")", !running && unpack > 0);
+    SetButton(ID_BENCH, L"Run Benchmark", !running && BenchTarget() != nullptr);
+    ShowWindow(GetDlgItem(window, ID_BENCH), tab == ID_TAB_BENCH ? SW_SHOW : SW_HIDE);
     InvalidateRect(window, nullptr, FALSE);
 }
 
@@ -237,6 +249,7 @@ void StartBatch(bool compress) {
     std::vector<Item*> targets = Targets(compress);
     if (targets.empty()) return;
     batch = targets;
+    viewed = 0;
     compressing = compress;
     unsigned parallel = batch.size() < MAX_PARALLEL ? static_cast<unsigned>(batch.size()) : MAX_PARALLEL;
     if (parallel > threadCount) parallel = threadCount;
@@ -244,8 +257,7 @@ void StartBatch(bool compress) {
 
     for (auto& item : items) item->inBatch = false;
     for (Item* item : batch) {
-        item->progress.done = 0;
-        item->progress.total = 0;
+        item->progress.Reset();
         item->stats = Stats();
         item->stats.progress = &item->progress;
         item->threads = each;
@@ -289,6 +301,22 @@ void FinishBatch() {
     Refresh();
 }
 
+void StartBench() {
+    Item* target = BenchTarget();
+    if (running || !target) return;
+    if (!StartBenchmark(window, target->path, WM_BENCH_UPDATE)) return;
+    for (auto& item : items) item->inBatch = false;
+    running = true;                        // blocks other work while measuring
+    message = L"Benchmark running. Close other programs for steadier results.";
+}
+
+void FinishBench() {
+    running = false;
+    message = L"Benchmark finished.";
+    SetWindowTextW(window, TITLE);
+    Refresh();
+}
+
 void ShowInFolder(const std::wstring& path) {
     std::wstring arguments = L"/select,\"" + path + L"\"";
     ShellExecuteW(window, L"open", L"explorer.exe", arguments.c_str(), nullptr, SW_SHOWNORMAL);
@@ -298,7 +326,7 @@ struct ListArea { int top, bottom, row, visible; };
 
 ListArea Area(int height) {
     ListArea area;
-    area.top = S(108);
+    area.top = S(146);
     area.bottom = height - S(170);
     area.row = S(58);
     area.visible = (area.bottom - area.top) / area.row;
@@ -310,7 +338,7 @@ int ItemAt(int x, int y) {
     RECT r;
     GetClientRect(window, &r);
     ListArea area = Area(r.bottom);
-    if (x < S(20) || x >= r.right - S(20) || y < area.top) return -1;
+    if (tab != ID_TAB_FILES || x < S(20) || x >= r.right - S(20) || y < area.top) return -1;
     int row = (y - area.top) / area.row;
     int index = row + scroll;
     return row < area.visible && index < static_cast<int>(items.size()) ? index : -1;
@@ -499,6 +527,19 @@ void Paint(HDC dc, int width, int height) {
              track * area.visible / count, MUTED);
     }
 
+    if (tab != ID_TAB_FILES) {             // these tabs cover the file list
+        RECT view = {S(20), area.top, width - S(20), area.bottom};
+        Fill(dc, view.left, view.top, view.right - view.left, view.bottom - view.top, PANEL);
+        if (tab == ID_TAB_THREADS) {
+            std::vector<ThreadViewItem> shown;
+            for (const auto& item : items)
+                if (item->inBatch) shown.push_back({item->path, &item->progress});
+            DrawThreadView(dc, view, dpi, shown, viewed);
+        } else {
+            DrawBenchmarkView(dc, view, dpi);
+        }
+    }
+
     uint64_t done = 0, total = 0, in = 0, out = 0;
     int finished = 0, members = 0;
     for (const auto& entry : items) {
@@ -549,7 +590,8 @@ void Paint(HDC dc, int width, int height) {
 void DrawButton(const DRAWITEMSTRUCT& info) {
     bool disabled = (info.itemState & ODS_DISABLED) != 0;
     bool pressed = (info.itemState & ODS_SELECTED) != 0;
-    bool primary = info.CtlID == ID_COMPRESS || info.CtlID == ID_DECOMPRESS;
+    bool primary = info.CtlID == ID_COMPRESS || info.CtlID == ID_DECOMPRESS ||
+                   info.CtlID == ID_BENCH || static_cast<int>(info.CtlID) == tab;
     COLORREF fill = disabled ? PANEL : (primary ? ACCENT : TRACK);
     if (pressed) fill = MUTED;
     SetDCBrushColor(info.hDC, fill);
@@ -568,6 +610,10 @@ void Place(int id, int x, int y, int w, int h) {
 }
 
 void Layout(int width, int height) {
+    Place(ID_TAB_FILES, S(20), S(104), S(110), S(32));
+    Place(ID_TAB_THREADS, S(134), S(104), S(110), S(32));
+    Place(ID_TAB_BENCH, S(248), S(104), S(110), S(32));
+    Place(ID_BENCH, width - S(180), S(104), S(160), S(32));
     Place(ID_ADD_FILES, S(20), S(60), S(110), S(34));
     Place(ID_ADD_FOLDER, S(140), S(60), S(110), S(34));
     Place(ID_REMOVE, S(260), S(60), S(110), S(34));
@@ -600,6 +646,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         CreateButton(L"+", ID_MORE);
         CreateButton(L"Compress", ID_COMPRESS);
         CreateButton(L"Decompress", ID_DECOMPRESS);
+        CreateButton(L"Files", ID_TAB_FILES);
+        CreateButton(L"Threads", ID_TAB_THREADS);
+        CreateButton(L"Benchmark", ID_TAB_BENCH);
+        CreateButton(L"Run Benchmark", ID_BENCH);
         DragAcceptFiles(hwnd, TRUE);
         Refresh();
         return 0;
@@ -609,7 +659,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     case WM_GETMINMAXINFO: {
         MINMAXINFO* limits = reinterpret_cast<MINMAXINFO*>(lParam);
-        limits->ptMinTrackSize = {S(860), S(520)};
+        limits->ptMinTrackSize = {S(860), S(660)};
         return 0;
     }
     case WM_COMMAND:
@@ -624,6 +674,14 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case ID_MORE:       if (!running && threadCount < MAX_THREADS) threadCount++; break;
         case ID_COMPRESS:   StartBatch(true); break;
         case ID_DECOMPRESS: StartBatch(false); break;
+        case ID_BENCH:      StartBench(); break;
+        case ID_TAB_FILES:
+        case ID_TAB_THREADS:
+        case ID_TAB_BENCH:
+            tab = LOWORD(wParam);
+            for (int id = ID_TAB_FILES; id <= ID_TAB_BENCH; id++)
+                InvalidateRect(GetDlgItem(hwnd, id), nullptr, FALSE);
+            break;
         }
         SetFocus(hwnd);                 // so the keyboard keeps working
         Refresh();
@@ -641,7 +699,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
     case WM_LBUTTONDOWN:
-        Click(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+        if (tab == ID_TAB_FILES) Click(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+        else if (tab == ID_TAB_THREADS) viewed++;
         Refresh();
         return 0;
     case WM_LBUTTONDBLCLK: {
@@ -688,6 +747,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     case WM_BATCH_DONE:
         FinishBatch();
+        return 0;
+    case WM_BENCH_UPDATE:
+        if (wParam == 1) FinishBench();
+        InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     case WM_DRAWITEM:
         DrawButton(*reinterpret_cast<DRAWITEMSTRUCT*>(lParam));
@@ -750,7 +813,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
 
     HWND created = CreateWindowW(type.lpszClassName, TITLE,
                                  WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-                                 CW_USEDEFAULT, CW_USEDEFAULT, S(900), S(640),
+                                 CW_USEDEFAULT, CW_USEDEFAULT, S(960), S(760),
                                  nullptr, nullptr, instance, nullptr);
     if (!created) return 1;
     BOOL dark = TRUE;

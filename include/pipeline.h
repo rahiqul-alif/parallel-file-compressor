@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "compressor.h"
 #include "format.h"
 
 // One block of work moving through the pipeline
@@ -23,4 +24,5 @@ public:
     virtual bool  Write(Job& job) = 0;                  // writer thread
 };
 
-bool RunPipeline(Stage& stage, uint64_t blockCount, unsigned workers);
+bool RunPipeline(Stage& stage, uint64_t blockCount, unsigned workers,
+                 Progress* trace = nullptr);
