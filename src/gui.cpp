@@ -13,14 +13,18 @@
 
 namespace {
 
-enum Id { ID_ADD_FILES = 100, ID_ADD_FOLDER, ID_CLEAR, ID_FEWER, ID_MORE, ID_COMPRESS, ID_DECOMPRESS };
-enum ItemState { WAITING, RUNNING, DONE, FAILED, SKIPPED };
+enum Id { ID_ADD_FILES = 100, ID_ADD_FOLDER, ID_REMOVE, ID_CLEAR, ID_FEWER, ID_MORE,
+          ID_COMPRESS, ID_DECOMPRESS, ID_SHOW, ID_SHOW_RESULT, ID_ADD_RESULT };
+enum ItemState { IDLE, WAITING, RUNNING, DONE, FAILED };
 
 const UINT     WM_BATCH_DONE = WM_APP + 1;
+const wchar_t* const TITLE    = L"Parallel File Compressor by Alif";
 const unsigned MAX_PARALLEL  = 4;          // items processed at the same time
 
 const COLORREF BACK    = RGB(18, 20, 28);
 const COLORREF PANEL   = RGB(30, 34, 46);
+const COLORREF HOVER   = RGB(38, 43, 59);
+const COLORREF CHOSEN  = RGB(44, 58, 92);
 const COLORREF TRACK   = RGB(52, 58, 76);
 const COLORREF TEXT    = RGB(232, 235, 244);
 const COLORREF MUTED   = RGB(140, 148, 170);
@@ -29,12 +33,17 @@ const COLORREF GOOD    = RGB(61, 204, 135);
 const COLORREF BAD     = RGB(240, 96, 105);
 
 struct Item {
-    std::wstring     path;
-    Progress         progress;
-    Stats            stats;
-    std::atomic<int> state{WAITING};
-    unsigned         threads = 0;
-    DWORD            coordinator = 0;      // Windows thread ID
+    std::wstring       path;
+    std::wstring       output;
+    std::wstring       kind;                  // "Folder" or the file size
+    Progress           progress;
+    Stats              stats;
+    std::atomic<int>   state{IDLE};
+    std::atomic<DWORD> coordinator{0};        // Windows thread ID
+    unsigned           threads = 0;
+    bool               selected = false;
+    bool               inBatch = false;
+    bool               compressed = false;    // what the last run did
 };
 
 HWND   window;
@@ -42,8 +51,12 @@ HFONT  normalFont, titleFont;
 HBRUSH backBrush;
 int    dpi = 96;
 int    scroll = 0;
+int    hover = -1;
+bool   overCross = false;                  // mouse is on a remove button
+int    anchor = -1;                        // start of a Shift selection
 
 std::vector<std::unique_ptr<Item>> items;
+std::vector<Item*>    batch;                // items being processed now
 unsigned              threadCount = 1;
 bool                  running = false;
 bool                  compressing = true;
@@ -76,6 +89,25 @@ std::wstring FreeName(const std::wstring& wanted) {
     return wanted;
 }
 
+std::wstring Number(double value, const wchar_t* unit) {
+    wchar_t text[64];
+    swprintf(text, 64, L"%.2f %ls", value, unit);
+    return text;
+}
+
+std::wstring SizeText(uint64_t bytes) {
+    if (bytes < 1024) return std::to_wstring(bytes) + L" bytes";
+    if (bytes < 1048576) return Number(bytes / 1024.0, L"KB");
+    return Number(bytes / 1048576.0, L"MB");
+}
+
+std::wstring Describe(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA info;
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &info)) return L"Not found";
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return L"Folder";
+    return SizeText((static_cast<uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow);
+}
+
 std::wstring Widen(const std::string& text) {
     int length = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, nullptr, 0);
     if (length <= 1) return L"";
@@ -90,6 +122,7 @@ void AddItem(std::wstring path) {
         if (_wcsicmp(item->path.c_str(), path.c_str()) == 0) return;
     auto item = std::make_unique<Item>();
     item->path = path;
+    item->kind = Describe(path);
     items.push_back(std::move(item));
 }
 
@@ -124,18 +157,13 @@ void PickItems(bool folders) {
 
 void ProcessItem(Item& item) {
     item.coordinator = GetCurrentThreadId();
-    if (!compressing && !EndsWithAlifz(item.path)) {
-        item.state = SKIPPED;
-        return;
-    }
     item.state = RUNNING;
-    std::wstring output;
-    if (compressing) output = FreeName(item.path + L".alifz");
-    else             output = FreeName(item.path.substr(0, item.path.size() - 6));
+    if (compressing) item.output = FreeName(item.path + L".alifz");
+    else             item.output = FreeName(item.path.substr(0, item.path.size() - 6));
 
     bool ok = compressing
-        ? PackPath(item.path.c_str(), output.c_str(), item.threads, item.stats)
-        : UnpackPath(item.path.c_str(), output.c_str(), item.threads, item.stats);
+        ? PackPath(item.path.c_str(), item.output.c_str(), item.threads, item.stats)
+        : UnpackPath(item.path.c_str(), item.output.c_str(), item.threads, item.stats);
     item.state = ok ? DONE : FAILED;
 }
 
@@ -143,38 +171,92 @@ void ProcessItem(Item& item) {
 DWORD WINAPI CoordinatorMain(LPVOID) {
     for (;;) {
         size_t index = nextItem++;
-        if (index >= items.size()) break;
-        ProcessItem(*items[index]);
+        if (index >= batch.size()) break;
+        ProcessItem(*batch[index]);
     }
     if (--activeCoordinators == 0) PostMessageW(window, WM_BATCH_DONE, 0, 0);
     return 0;
 }
 
-void EnableButtons(bool enabled) {
-    for (int id = ID_ADD_FILES; id <= ID_DECOMPRESS; id++)
-        EnableWindow(GetDlgItem(window, id), enabled);
+int SelectedCount() {
+    int count = 0;
+    for (const auto& item : items) count += item->selected ? 1 : 0;
+    return count;
+}
+
+// The selected items, or all items if nothing is selected, of the right type
+std::vector<Item*> Targets(bool compress) {
+    bool onlySelected = SelectedCount() > 0;
+    std::vector<Item*> list;
+    for (const auto& item : items)
+        if ((!onlySelected || item->selected) && EndsWithAlifz(item->path) != compress)
+            list.push_back(item.get());
+    return list;
+}
+
+void SetButton(int id, const std::wstring& text, bool enabled) {
+    HWND button = GetDlgItem(window, id);
+    wchar_t old[64];
+    GetWindowTextW(button, old, 64);
+    if (text != old) {
+        SetWindowTextW(button, text.c_str());
+        InvalidateRect(button, nullptr, FALSE);
+    }
+    if ((IsWindowEnabled(button) != 0) != enabled) EnableWindow(button, enabled);
+}
+
+// Button labels and states follow the current selection
+void Refresh() {
+    int selected = SelectedCount();
+    size_t pack = Targets(true).size(), unpack = Targets(false).size();
+    SetButton(ID_REMOVE, selected ? L"Remove (" + std::to_wstring(selected) + L")" : L"Remove",
+              !running && selected > 0);
+    SetButton(ID_CLEAR, L"Clear All", !running && !items.empty());
+    SetButton(ID_FEWER, L"-", !running && threadCount > 1);
+    SetButton(ID_MORE, L"+", !running && threadCount < MAX_THREADS);
+    SetButton(ID_COMPRESS, L"Compress (" + std::to_wstring(pack) + L")", !running && pack > 0);
+    SetButton(ID_DECOMPRESS, L"Decompress (" + std::to_wstring(unpack) + L")", !running && unpack > 0);
+    InvalidateRect(window, nullptr, FALSE);
+}
+
+void SelectAll(bool value) {
+    for (auto& item : items) item->selected = value;
+}
+
+void RemoveSelected() {
+    if (running) return;
+    batch.clear();
+    for (size_t i = items.size(); i > 0; i--)
+        if (items[i - 1]->selected) items.erase(items.begin() + (i - 1));
+    anchor = hover = -1;
+    message = L"Removed from the list. Files on disk were not touched.";
 }
 
 void StartBatch(bool compress) {
-    if (running || items.empty()) return;
+    if (running) return;
+    std::vector<Item*> targets = Targets(compress);
+    if (targets.empty()) return;
+    batch = targets;
     compressing = compress;
-    unsigned parallel = items.size() < MAX_PARALLEL ? static_cast<unsigned>(items.size()) : MAX_PARALLEL;
+    unsigned parallel = batch.size() < MAX_PARALLEL ? static_cast<unsigned>(batch.size()) : MAX_PARALLEL;
     if (parallel > threadCount) parallel = threadCount;
     unsigned each = threadCount / parallel;
 
-    for (auto& item : items) {
+    for (auto& item : items) item->inBatch = false;
+    for (Item* item : batch) {
         item->progress.done = 0;
         item->progress.total = 0;
         item->stats = Stats();
         item->stats.progress = &item->progress;
         item->threads = each;
         item->coordinator = 0;
+        item->inBatch = true;
+        item->compressed = compress;
         item->state = WAITING;
     }
     nextItem = 0;
     running = true;
     message = compress ? L"Compressing..." : L"Decompressing...";
-    EnableButtons(false);
     QueryPerformanceCounter(&startTime);
 
     activeCoordinators = parallel;
@@ -195,19 +277,130 @@ void FinishBatch() {
     QueryPerformanceCounter(&endTime);
     running = false;
     KillTimer(window, 1);
-    EnableButtons(true);
 
-    int done = 0, failed = 0, skipped = 0;
-    for (auto& item : items) {
-        int state = item->state;
-        if (state == DONE) done++;
-        if (state == FAILED) failed++;
-        if (state == SKIPPED) skipped++;
+    int done = 0, failed = 0;
+    for (Item* item : batch) {
+        if (item->state == DONE) done++;
+        else failed++;
     }
-    message = L"Finished: " + std::to_wstring(done) + L" done, " + std::to_wstring(failed) +
-              L" failed, " + std::to_wstring(skipped) + L" skipped.";
+    message = L"Finished: " + std::to_wstring(done) + L" done, " + std::to_wstring(failed) + L" failed.";
     if (failed) message += L"  Last error: " + Widen(RecentError());
-    InvalidateRect(window, nullptr, FALSE);
+    SetWindowTextW(window, TITLE);
+    Refresh();
+}
+
+void ShowInFolder(const std::wstring& path) {
+    std::wstring arguments = L"/select,\"" + path + L"\"";
+    ShellExecuteW(window, L"open", L"explorer.exe", arguments.c_str(), nullptr, SW_SHOWNORMAL);
+}
+
+struct ListArea { int top, bottom, row, visible; };
+
+ListArea Area(int height) {
+    ListArea area;
+    area.top = S(108);
+    area.bottom = height - S(170);
+    area.row = S(58);
+    area.visible = (area.bottom - area.top) / area.row;
+    return area;
+}
+
+// Which item is under the mouse, or -1
+int ItemAt(int x, int y) {
+    RECT r;
+    GetClientRect(window, &r);
+    ListArea area = Area(r.bottom);
+    if (x < S(20) || x >= r.right - S(20) || y < area.top) return -1;
+    int row = (y - area.top) / area.row;
+    int index = row + scroll;
+    return row < area.visible && index < static_cast<int>(items.size()) ? index : -1;
+}
+
+void Click(int x, int y) {
+    SetFocus(window);
+    int index = ItemAt(x, y);
+    RECT r;
+    GetClientRect(window, &r);
+    if (index < 0) {
+        ListArea area = Area(r.bottom);
+        if (y >= area.top && y < area.bottom) SelectAll(false);
+        return;
+    }
+    bool ctrl = GetKeyState(VK_CONTROL) < 0, shift = GetKeyState(VK_SHIFT) < 0;
+    if (x >= r.right - S(60)) {                       // the cross removes one item
+        if (running) return;
+        batch.clear();
+        items.erase(items.begin() + index);
+        anchor = hover = -1;
+        return;
+    }
+    if (shift && anchor >= 0 && anchor < static_cast<int>(items.size())) {
+        if (!ctrl) SelectAll(false);
+        int from = anchor < index ? anchor : index, to = anchor < index ? index : anchor;
+        for (int i = from; i <= to; i++) items[i]->selected = true;
+        return;
+    }
+    if (ctrl || x < S(62)) {                          // check box or Ctrl+click
+        items[index]->selected = !items[index]->selected;
+    } else {
+        SelectAll(false);
+        items[index]->selected = true;
+    }
+    anchor = index;
+}
+
+void ContextMenu(int x, int y) {
+    int index = ItemAt(x, y);
+    if (index < 0) return;
+    if (!items[index]->selected) {
+        SelectAll(false);
+        items[index]->selected = true;
+        anchor = index;
+    }
+    Refresh();
+    Item* item = items[index].get();
+    bool hasResult = item->state == DONE;
+    auto flag = [](bool enabled) -> UINT { return enabled ? MF_STRING : MF_STRING | MF_GRAYED; };
+
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, flag(!running && !Targets(true).empty()), ID_COMPRESS, L"Compress selected");
+    AppendMenuW(menu, flag(!running && !Targets(false).empty()), ID_DECOMPRESS, L"Decompress selected");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, ID_SHOW, L"Show in folder");
+    AppendMenuW(menu, flag(hasResult), ID_SHOW_RESULT, L"Show result in folder");
+    AppendMenuW(menu, flag(hasResult), ID_ADD_RESULT, L"Add result to list");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, flag(!running), ID_REMOVE, L"Remove from list\tDel");
+
+    POINT point = {x, y};
+    ClientToScreen(window, &point);
+    int choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, window, nullptr);
+    DestroyMenu(menu);
+
+    if (choice == ID_SHOW) ShowInFolder(item->path);
+    else if (choice == ID_SHOW_RESULT) ShowInFolder(item->output);
+    else if (choice == ID_ADD_RESULT) AddItem(item->output);
+    else if (choice) SendMessageW(window, WM_COMMAND, choice, 0);
+}
+
+void KeyDown(WPARAM key) {
+    int count = static_cast<int>(items.size());
+    if (key == VK_DELETE) RemoveSelected();
+    else if (key == VK_ESCAPE) SelectAll(false);
+    else if (key == 'A' && GetKeyState(VK_CONTROL) < 0) SelectAll(true);
+    else if ((key == VK_UP || key == VK_DOWN) && count > 0) {
+        int next = anchor < 0 ? 0 : anchor + (key == VK_UP ? -1 : 1);
+        if (next < 0) next = 0;
+        if (next >= count) next = count - 1;
+        SelectAll(false);
+        items[next]->selected = true;
+        anchor = next;
+        RECT r;
+        GetClientRect(window, &r);
+        int visible = Area(r.bottom).visible;
+        if (next < scroll) scroll = next;
+        if (next >= scroll + visible) scroll = next - visible + 1;
+    }
 }
 
 void Fill(HDC dc, int x, int y, int w, int h, COLORREF color) {
@@ -224,72 +417,106 @@ void Label(HDC dc, int x, int y, int w, int h, const std::wstring& text, COLORRE
               align | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS | DT_NOPREFIX);
 }
 
-std::wstring Number(double value, const wchar_t* unit) {
-    wchar_t text[64];
-    swprintf(text, 64, L"%.2f %ls", value, unit);
-    return text;
+// A large remove button that turns red under the mouse
+void DrawCross(HDC dc, int x, int y, bool rowHover) {
+    int size = S(26);
+    bool active = rowHover && !running;
+    if (active) Fill(dc, x, y, size, size, overCross ? BAD : TRACK);
+    HPEN pen = CreatePen(PS_SOLID, S(2), running ? TRACK : (active ? TEXT : MUTED));
+    HGDIOBJ old = SelectObject(dc, pen);
+    int a = S(7), b = size - S(7);
+    MoveToEx(dc, x + a, y + a, nullptr);
+    LineTo(dc, x + b, y + b);
+    MoveToEx(dc, x + b, y + a, nullptr);
+    LineTo(dc, x + a, y + b);
+    SelectObject(dc, old);
+    DeleteObject(pen);
 }
 
 void Paint(HDC dc, int width, int height) {
     Fill(dc, 0, 0, width, height, BACK);
     SetBkMode(dc, TRANSPARENT);
     SelectObject(dc, titleFont);
-    Label(dc, S(20), S(10), width - S(40), S(36), L"Parallel File Compressor by Alif", TEXT);
+    Label(dc, S(20), S(10), width - S(40), S(36), TITLE, TEXT);
     SelectObject(dc, normalFont);
 
     Label(dc, width - S(190), S(60), S(120), S(34),
           L"Threads: " + std::to_wstring(threadCount), TEXT, DT_CENTER);
 
-    int top = S(108), rowHeight = S(58);
-    int bottom = height - S(170);
-    Fill(dc, S(20), top, width - S(40), bottom - top, PANEL);
+    ListArea area = Area(height);
+    Fill(dc, S(20), area.top, width - S(40), area.bottom - area.top, PANEL);
 
-    int visible = (bottom - top) / rowHeight;
-    int last = static_cast<int>(items.size()) - visible;
-    if (scroll > last) scroll = last;
+    int count = static_cast<int>(items.size());
+    if (scroll > count - area.visible) scroll = count - area.visible;
     if (scroll < 0) scroll = 0;
 
     if (items.empty())
-        Label(dc, S(20), top, width - S(40), bottom - top, L"Nothing added yet", MUTED, DT_CENTER);
+        Label(dc, S(20), area.top, width - S(40), area.bottom - area.top,
+              L"Drag files or folders here", MUTED, DT_CENTER);
 
-    uint64_t done = 0, total = 0, in = 0, out = 0;
-    int finished = 0;
-    for (size_t i = 0; i < items.size(); i++) {
+    for (int i = scroll; i < count && i < scroll + area.visible; i++) {
         Item& item = *items[i];
         int state = item.state;
+        int y = area.top + (i - scroll) * area.row;
         uint64_t d = item.progress.done, t = item.progress.total;
-        done += d;
-        total += t;
+        double part = state == DONE ? 1.0 : (t ? static_cast<double>(d) / t : 0.0);
+
+        if (item.selected || i == hover)
+            Fill(dc, S(20), y, width - S(40), area.row, item.selected ? CHOSEN : HOVER);
+        Fill(dc, S(32), y + S(11), S(14), S(14), MUTED);
+        Fill(dc, S(34), y + S(13), S(10), S(10), item.selected ? ACCENT : PANEL);
+
+        std::wstring status = L"Ready";
+        COLORREF color = MUTED;
+        if (state == WAITING) status = L"Waiting";
+        if (state == RUNNING) { status = std::to_wstring(static_cast<int>(part * 100)) + L"%"; color = ACCENT; }
+        if (state == DONE) { status = L"Done"; color = GOOD; }
+        if (state == FAILED) { status = L"Failed"; color = BAD; }
+
+        std::wstring detail = item.kind;
+        if (state == RUNNING)
+            detail += L"     Thread ID " + std::to_wstring(item.coordinator.load()) + L"  +  " +
+                      std::to_wstring(item.threads) + L" worker(s)";
         if (state == DONE) {
+            detail = SizeText(item.stats.inputBytes) + L"  \x2192  " + SizeText(item.stats.outputBytes) +
+                     L"     " + Number(item.stats.seconds, L"s") + L"     Thread ID " +
+                     std::to_wstring(item.coordinator.load()) + L"  +  " +
+                     std::to_wstring(item.threads) + L" worker(s)";
+        }
+
+        Label(dc, S(58), y + S(6), width - S(290), S(22), item.path, TEXT);
+        Label(dc, width - S(220), y + S(6), S(150), S(22), status, color, DT_RIGHT);
+        DrawCross(dc, width - S(60), y + S(4), i == hover);
+        Fill(dc, S(58), y + S(32), width - S(92), S(6), TRACK);
+        Fill(dc, S(58), y + S(32), static_cast<int>((width - S(92)) * part), S(6),
+             state == DONE ? GOOD : (state == FAILED ? BAD : ACCENT));
+        Label(dc, S(58), y + S(40), width - S(92), S(17), detail, MUTED);
+    }
+
+    if (count > area.visible && area.visible > 0) {         // scroll position
+        int track = area.bottom - area.top;
+        Fill(dc, width - S(26), area.top + track * scroll / count, S(4),
+             track * area.visible / count, MUTED);
+    }
+
+    uint64_t done = 0, total = 0, in = 0, out = 0;
+    int finished = 0, members = 0;
+    for (const auto& entry : items) {
+        Item& item = *entry;
+        if (!item.inBatch) continue;
+        members++;
+        done += item.progress.done;
+        total += item.progress.total;
+        int state = item.state;
+        if (state == DONE || state == FAILED) finished++;
+        if (state == DONE && item.compressed) {
             in += item.stats.inputBytes;
             out += item.stats.outputBytes;
         }
-        if (state == DONE || state == FAILED || state == SKIPPED) finished++;
-
-        int row = static_cast<int>(i) - scroll;
-        if (row < 0 || row >= visible) continue;
-        int y = top + row * rowHeight;
-        double part = state == DONE ? 1.0 : (t ? static_cast<double>(d) / t : 0.0);
-
-        std::wstring status = L"Waiting";
-        COLORREF color = ACCENT;
-        if (state == RUNNING) status = std::to_wstring(static_cast<int>(part * 100)) + L"%";
-        if (state == DONE) { status = L"Done"; color = GOOD; }
-        if (state == FAILED) { status = L"Failed"; color = BAD; }
-        if (state == SKIPPED) status = L"Skipped (not .alifz)";
-
-        Label(dc, S(34), y + S(6), width - S(270), S(22), item.path, TEXT);
-        Label(dc, width - S(220), y + S(6), S(186), S(22), status, color, DT_RIGHT);
-        Fill(dc, S(34), y + S(32), width - S(68), S(7), TRACK);
-        Fill(dc, S(34), y + S(32), static_cast<int>((width - S(68)) * part), S(7), color);
-        if (item.coordinator && state != SKIPPED)
-            Label(dc, S(34), y + S(40), width - S(68), S(16),
-                  L"Thread ID " + std::to_wstring(item.coordinator) + L"  +  " +
-                  std::to_wstring(item.threads) + L" worker(s)", MUTED);
     }
 
     double seconds = 0;
-    if (running || finished) {
+    if (members) {
         LARGE_INTEGER now = endTime, frequency;
         if (running) QueryPerformanceCounter(&now);
         QueryPerformanceFrequency(&frequency);
@@ -297,12 +524,12 @@ void Paint(HDC dc, int width, int height) {
     }
     double speed = seconds > 0 ? done / 1048576.0 / seconds : 0;
 
-    int y = bottom + S(10);
-    std::wstring summary = L"Items: " + std::to_wstring(finished) + L" / " + std::to_wstring(items.size()) +
+    int y = area.bottom + S(10);
+    std::wstring summary = L"Done: " + std::to_wstring(finished) + L" / " + std::to_wstring(members) +
                            L"     Processed: " + Number(done / 1048576.0, L"MB") +
                            L"     Time: " + Number(seconds, L"s") +
                            L"     Speed: " + Number(speed, L"MB/s");
-    if (compressing && in > 0)
+    if (in > 0)
         summary += L"     Saved: " + Number(100.0 * (1.0 - static_cast<double>(out) / in), L"%");
     Label(dc, S(20), y, width - S(40), S(24), summary, TEXT);
 
@@ -310,6 +537,13 @@ void Paint(HDC dc, int width, int height) {
     Fill(dc, S(20), y + S(30), width - S(40), S(10), TRACK);
     Fill(dc, S(20), y + S(30), static_cast<int>((width - S(40)) * overall), S(10), ACCENT);
     Label(dc, S(20), y + S(46), width - S(40), S(24), message, MUTED);
+    Label(dc, S(20), height - S(52), width - S(380), S(24),
+          L"Ctrl / Shift: multi-select    Del: remove    Right-click: menu", MUTED);
+
+    if (running) {
+        std::wstring caption = std::to_wstring(static_cast<int>(overall * 100)) + L"% - " + TITLE;
+        SetWindowTextW(window, caption.c_str());
+    }
 }
 
 void DrawButton(const DRAWITEMSTRUCT& info) {
@@ -336,7 +570,8 @@ void Place(int id, int x, int y, int w, int h) {
 void Layout(int width, int height) {
     Place(ID_ADD_FILES, S(20), S(60), S(110), S(34));
     Place(ID_ADD_FOLDER, S(140), S(60), S(110), S(34));
-    Place(ID_CLEAR, S(260), S(60), S(80), S(34));
+    Place(ID_REMOVE, S(260), S(60), S(110), S(34));
+    Place(ID_CLEAR, S(380), S(60), S(90), S(34));
     Place(ID_FEWER, width - S(230), S(60), S(36), S(34));
     Place(ID_MORE, width - S(66), S(60), S(46), S(34));
     Place(ID_COMPRESS, width - S(330), height - S(60), S(150), S(42));
@@ -359,12 +594,14 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         window = hwnd;
         CreateButton(L"Add Files", ID_ADD_FILES);
         CreateButton(L"Add Folder", ID_ADD_FOLDER);
-        CreateButton(L"Clear", ID_CLEAR);
+        CreateButton(L"Remove", ID_REMOVE);
+        CreateButton(L"Clear All", ID_CLEAR);
         CreateButton(L"-", ID_FEWER);
         CreateButton(L"+", ID_MORE);
         CreateButton(L"Compress", ID_COMPRESS);
         CreateButton(L"Decompress", ID_DECOMPRESS);
         DragAcceptFiles(hwnd, TRUE);
+        Refresh();
         return 0;
     case WM_SIZE:
         Layout(LOWORD(lParam), HIWORD(lParam));
@@ -372,38 +609,78 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     case WM_GETMINMAXINFO: {
         MINMAXINFO* limits = reinterpret_cast<MINMAXINFO*>(lParam);
-        limits->ptMinTrackSize = {S(760), S(520)};
+        limits->ptMinTrackSize = {S(860), S(520)};
         return 0;
     }
     case WM_COMMAND:
-        if (running) return 0;
         switch (LOWORD(wParam)) {
         case ID_ADD_FILES:  PickItems(false); break;
         case ID_ADD_FOLDER: PickItems(true); break;
-        case ID_CLEAR:      items.clear(); scroll = 0; message = L"List cleared."; break;
-        case ID_FEWER:      if (threadCount > 1) threadCount--; break;
-        case ID_MORE:       if (threadCount < MAX_THREADS) threadCount++; break;
+        case ID_REMOVE:     RemoveSelected(); break;
+        case ID_CLEAR:
+            if (!running) { batch.clear(); items.clear(); scroll = 0; anchor = hover = -1; message = L"List cleared."; }
+            break;
+        case ID_FEWER:      if (!running && threadCount > 1) threadCount--; break;
+        case ID_MORE:       if (!running && threadCount < MAX_THREADS) threadCount++; break;
         case ID_COMPRESS:   StartBatch(true); break;
         case ID_DECOMPRESS: StartBatch(false); break;
         }
-        InvalidateRect(hwnd, nullptr, FALSE);
+        SetFocus(hwnd);                 // so the keyboard keeps working
+        Refresh();
         return 0;
     case WM_DROPFILES: {
         HDROP drop = reinterpret_cast<HDROP>(wParam);
-        if (!running) {
-            UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
-            for (UINT i = 0; i < count; i++) {
-                std::vector<wchar_t> path(DragQueryFileW(drop, i, nullptr, 0) + 1);
-                DragQueryFileW(drop, i, path.data(), static_cast<UINT>(path.size()));
-                AddItem(path.data());
-            }
+        UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+        for (UINT i = 0; i < count; i++) {
+            std::vector<wchar_t> path(DragQueryFileW(drop, i, nullptr, 0) + 1);
+            DragQueryFileW(drop, i, path.data(), static_cast<UINT>(path.size()));
+            AddItem(path.data());
         }
         DragFinish(drop);
-        InvalidateRect(hwnd, nullptr, FALSE);
+        Refresh();
         return 0;
     }
+    case WM_LBUTTONDOWN:
+        Click(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+        Refresh();
+        return 0;
+    case WM_LBUTTONDBLCLK: {
+        int index = ItemAt(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+        RECT r;
+        GetClientRect(hwnd, &r);
+        if (index >= 0 && GET_X_LPARAM(lParam) >= S(62) && GET_X_LPARAM(lParam) < r.right - S(60))
+            ShowInFolder(items[index]->path);
+        return 0;
+    }
+    case WM_RBUTTONUP:
+        ContextMenu(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+        Refresh();
+        return 0;
+    case WM_MOUSEMOVE: {
+        int index = ItemAt(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+        RECT r;
+        GetClientRect(hwnd, &r);
+        bool cross = index >= 0 && GET_X_LPARAM(lParam) >= r.right - S(60);
+        if (index != hover || cross != overCross) {
+            hover = index;
+            overCross = cross;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        TRACKMOUSEEVENT track = {sizeof(track), TME_LEAVE, hwnd, 0};
+        TrackMouseEvent(&track);
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        hover = -1;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    case WM_KEYDOWN:
+        KeyDown(wParam);
+        Refresh();
+        return 0;
     case WM_MOUSEWHEEL:
         scroll += GET_WHEEL_DELTA_WPARAM(wParam) > 0 ? -1 : 1;
+        hover = -1;
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     case WM_TIMER:
@@ -463,6 +740,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     backBrush = CreateSolidBrush(BACK);
 
     WNDCLASSW type = {};
+    type.style = CS_DBLCLKS;
     type.lpfnWndProc = WindowProc;
     type.hInstance = instance;
     type.hCursor = LoadCursor(nullptr, IDC_ARROW);
@@ -470,7 +748,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     type.lpszClassName = L"AlifCompressor";
     RegisterClassW(&type);
 
-    HWND created = CreateWindowW(type.lpszClassName, L"Alif Compressor",
+    HWND created = CreateWindowW(type.lpszClassName, TITLE,
                                  WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                                  CW_USEDEFAULT, CW_USEDEFAULT, S(900), S(640),
                                  nullptr, nullptr, instance, nullptr);
