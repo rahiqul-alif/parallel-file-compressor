@@ -71,8 +71,20 @@ void FilterBlock(uint8_t* data, uint32_t size, uint64_t position,
     if (from >= to) return;
     uint8_t* p = data + (from - position);
     size_t n = static_cast<size_t>(to - from);
-    if (restore)
+    uint64_t start = from - info.offset;
+    auto colors = [&](int sign) {          // blue and red as differences from green
+        for (size_t i = 0; i + 2 < n; i++) {
+            uint64_t column = (start + i) % info.stride;
+            if (column % info.bpp != 0 || column + 2 >= info.stride) continue;
+            p[i]     = static_cast<uint8_t>(p[i] + sign * p[i + 1]);
+            p[i + 2] = static_cast<uint8_t>(p[i + 2] + sign * p[i + 1]);
+        }
+    };
+    if (restore) {
+        colors(1);
         for (size_t i = 0; i < n; i++) p[i] = static_cast<uint8_t>(p[i] + Predict(p, i, info));
-    else                                   // backwards, so neighbours are still original
+    } else {                               // backwards, so neighbours are still original
         for (size_t i = n; i-- > 0;) p[i] = static_cast<uint8_t>(p[i] - Predict(p, i, info));
+        colors(-1);
+    }
 }
