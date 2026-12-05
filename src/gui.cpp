@@ -11,12 +11,14 @@
 
 #include "compressor.h"
 #include "views.h"
+#include "image.h"
+#include "preview.h"
 
 namespace {
 
 enum Id { ID_ADD_FILES = 100, ID_ADD_FOLDER, ID_REMOVE, ID_CLEAR, ID_FEWER, ID_MORE,
           ID_COMPRESS, ID_DECOMPRESS, ID_SHOW, ID_SHOW_RESULT, ID_ADD_RESULT,
-          ID_TAB_FILES, ID_TAB_THREADS, ID_TAB_BENCH, ID_BENCH };
+          ID_TAB_FILES, ID_TAB_THREADS, ID_TAB_BENCH, ID_BENCH, ID_PREVIEW };
 enum ItemState { IDLE, WAITING, RUNNING, DONE, FAILED };
 
 const UINT     WM_BATCH_DONE = WM_APP + 1;
@@ -75,7 +77,8 @@ std::wstring          message = L"Add files or folders, or drag them into the wi
 int S(int value) { return MulDiv(value, dpi, 96); }
 
 bool EndsWithAlifz(const std::wstring& path) {
-    return path.size() > 6 && _wcsicmp(path.c_str() + path.size() - 6, L".alifz") == 0;
+    return IsImageOutput(path) ||
+           (path.size() > 6 && _wcsicmp(path.c_str() + path.size() - 6, L".alifz") == 0);
 }
 
 bool Exists(const std::wstring& path) {
@@ -161,10 +164,24 @@ void PickItems(bool folders) {
     dialog->Release();
 }
 
+bool IsBmp(const std::wstring& path) {
+    return path.size() > 4 && _wcsicmp(path.c_str() + path.size() - 4, L".bmp") == 0;
+}
+
+// Supported BMP files are saved as .alifp, everything else as .alifz
+const wchar_t* ArchiveType(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA data;
+    ImageInfo image;
+    if (IsBmp(path) && GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data) &&
+        LoadBmpInfo(path, (static_cast<uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow, image))
+        return L".alifp";
+    return L".alifz";
+}
+
 void ProcessItem(Item& item) {
     item.coordinator = GetCurrentThreadId();
     item.state = RUNNING;
-    if (compressing) item.output = FreeName(item.path + L".alifz");
+    if (compressing) item.output = FreeName(item.path + ArchiveType(item.path));
     else             item.output = FreeName(item.path.substr(0, item.path.size() - 6));
 
     bool ok = compressing
@@ -442,6 +459,8 @@ void ContextMenu(int x, int y) {
     AppendMenuW(menu, flag(!running && !Targets(true).empty()), ID_COMPRESS, L"Compress selected");
     AppendMenuW(menu, flag(!running && !Targets(false).empty()), ID_DECOMPRESS, L"Decompress selected");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, flag(!running && (IsBmp(item->path) || IsImageOutput(item->path))),
+                ID_PREVIEW, L"Preview image");
     AppendMenuW(menu, MF_STRING, ID_SHOW, L"Show in folder");
     AppendMenuW(menu, flag(hasResult), ID_SHOW_RESULT, L"Show result in folder");
     AppendMenuW(menu, flag(hasResult), ID_ADD_RESULT, L"Add result to list");
@@ -453,7 +472,10 @@ void ContextMenu(int x, int y) {
     int choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, window, nullptr);
     DestroyMenu(menu);
 
-    if (choice == ID_SHOW) ShowInFolder(item->path);
+    if (choice == ID_PREVIEW) {
+        if (!ShowPreview(window, item->path)) message = L"Cannot preview this image.";
+    }
+    else if (choice == ID_SHOW) ShowInFolder(item->path);
     else if (choice == ID_SHOW_RESULT) ShowInFolder(item->output);
     else if (choice == ID_ADD_RESULT) AddItem(item->output);
     else if (choice) SendMessageW(window, WM_COMMAND, choice, 0);
