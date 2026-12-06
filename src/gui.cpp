@@ -14,12 +14,14 @@
 #include "views.h"
 #include "image.h"
 #include "preview.h"
+#include "extract.h"
 
 namespace {
 
 enum Id { ID_ADD_FILES = 100, ID_ADD_FOLDER, ID_REMOVE, ID_CLEAR, ID_FEWER, ID_MORE,
           ID_COMPRESS, ID_DECOMPRESS, ID_SHOW, ID_SHOW_RESULT, ID_ADD_RESULT,
-          ID_TAB_FILES, ID_TAB_THREADS, ID_TAB_BENCH, ID_BENCH, ID_PREVIEW, ID_ASSOC };
+          ID_TAB_FILES, ID_TAB_THREADS, ID_TAB_BENCH, ID_TAB_CONTENTS, ID_BENCH, ID_PREVIEW, ID_ASSOC,
+          ID_EXTRACT, ID_CSELECT, ID_BROWSE };
 enum ItemState { IDLE, WAITING, RUNNING, DONE, FAILED };
 
 const UINT     WM_BATCH_DONE = WM_APP + 1;
@@ -74,6 +76,27 @@ std::atomic<unsigned> activeCoordinators{0};
 std::vector<HANDLE>   coordinators;
 LARGE_INTEGER         startTime, endTime;
 std::wstring          message = L"Add files or folders, or drag them into the window.";
+
+// "Contents" tab: what is inside the archive being browsed
+std::wstring       contentsPath;
+std::vector<Entry> contents;
+std::vector<bool>  contentsChosen;
+int                contentScroll = 0;
+int                contentAnchor = -1;
+
+// Extraction runs on its own thread
+struct ExtractJob {
+    std::wstring      archive, output;
+    std::vector<bool> chosen;
+    unsigned          threads = 1;
+    Stats             stats;
+    Progress          progress;
+    std::atomic<bool> finished{false};
+    bool              ok = false;
+};
+std::unique_ptr<ExtractJob> extractJob;
+HANDLE                      extractThread = nullptr;
+const UINT                  WM_EXTRACT_DONE = WM_APP + 3;
 
 int S(int value) { return MulDiv(value, dpi, 96); }
 
@@ -293,6 +316,13 @@ void Refresh() {
     SetButton(ID_DECOMPRESS, L"Decompress (" + std::to_wstring(unpack) + L")", !running && unpack > 0);
     SetButton(ID_BENCH, L"Run Benchmark", !running && BenchTarget() != nullptr);
     SetButton(ID_ASSOC, IsAssociated() ? L"Unlink file types" : L"Link file types", !running);
+    size_t picked = 0;
+    for (size_t i = 0; i < contentsChosen.size(); i++) picked += contentsChosen[i] ? 1 : 0;
+    SetButton(ID_EXTRACT, L"Extract selected (" + std::to_wstring(picked) + L")", !running && picked > 0);
+    SetButton(ID_CSELECT, picked > 0 && picked == contents.size() ? L"Clear selection" : L"Select all",
+              !running && !contents.empty());
+    ShowWindow(GetDlgItem(window, ID_EXTRACT), tab == ID_TAB_CONTENTS ? SW_SHOW : SW_HIDE);
+    ShowWindow(GetDlgItem(window, ID_CSELECT), tab == ID_TAB_CONTENTS ? SW_SHOW : SW_HIDE);
     ShowWindow(GetDlgItem(window, ID_BENCH), tab == ID_TAB_BENCH ? SW_SHOW : SW_HIDE);
     InvalidateRect(window, nullptr, FALSE);
 }
@@ -314,6 +344,7 @@ void StartBatch(bool compress) {
     if (running) return;
     std::vector<Item*> targets = Targets(compress);
     if (targets.empty()) return;
+    extractJob.reset();
     batch = targets;
     viewed = 0;
     compressing = compress;
@@ -404,6 +435,143 @@ ListArea Area(int height) {
     area.row = S(58);
     area.visible = (area.bottom - area.top) / area.row;
     return area;
+}
+
+bool IsArchiveFile(const std::wstring& path) {
+    return path.size() > 6 && _wcsicmp(path.c_str() + path.size() - 6, L".alifz") == 0;
+}
+
+// Reads the table of an archive and shows it in the Contents tab
+void Browse(const std::wstring& path) {
+    std::vector<Entry> entries;
+    uint32_t kind = 0;
+    if (!ListArchive(path.c_str(), entries, kind)) {
+        message = L"Cannot read this archive: " + Widen(RecentError());
+        return;
+    }
+    contentsPath = path;
+    contents = std::move(entries);
+    contentsChosen.assign(contents.size(), false);
+    contentScroll = 0;
+    contentAnchor = -1;
+    tab = ID_TAB_CONTENTS;
+    for (int id = ID_TAB_FILES; id <= ID_TAB_CONTENTS; id++)
+        InvalidateRect(GetDlgItem(window, id), nullptr, FALSE);
+}
+
+// A folder also marks everything inside it (they follow it in the list)
+void SetChosen(int index, bool value) {
+    contentsChosen[index] = value;
+    if (!contents[index].isFolder) return;
+    std::wstring prefix = contents[index].path + L"\\";
+    for (size_t j = static_cast<size_t>(index) + 1;
+         j < contents.size() && contents[j].path.compare(0, prefix.size(), prefix) == 0; j++)
+        contentsChosen[j] = value;
+}
+
+void ContentsClick(int x, int y) {
+    SetFocus(window);
+    RECT r;
+    GetClientRect(window, &r);
+    ListArea area = Area(r.bottom);
+    int top = area.top + S(34), row = S(24);
+    if (contentsPath.empty() || x < S(20) || x >= r.right - S(20) || y < top || y >= area.bottom) return;
+    int index = (y - top) / row + contentScroll;
+    int count = static_cast<int>(contents.size());
+    if (index >= count) return;
+    if (GetKeyState(VK_SHIFT) < 0 && contentAnchor >= 0 && contentAnchor < count) {
+        int from = contentAnchor < index ? contentAnchor : index;
+        int to = contentAnchor < index ? index : contentAnchor;
+        for (int i = from; i <= to; i++) contentsChosen[i] = true;
+    } else {
+        SetChosen(index, !contentsChosen[index]);
+    }
+    contentAnchor = index;
+}
+
+std::wstring PickFolder() {
+    std::wstring result;
+    IFileOpenDialog* dialog = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&dialog))))
+        return result;
+    DWORD options = 0;
+    dialog->GetOptions(&options);
+    dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+    dialog->SetTitle(L"Choose where to put the extracted files");
+    IShellItem* entry = nullptr;
+    if (SUCCEEDED(dialog->Show(window)) && SUCCEEDED(dialog->GetResult(&entry))) {
+        PWSTR path = nullptr;
+        if (SUCCEEDED(entry->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+            result = path;
+            CoTaskMemFree(path);
+        }
+        entry->Release();
+    }
+    dialog->Release();
+    return result;
+}
+
+DWORD WINAPI ExtractMain(LPVOID param) {
+    ExtractJob& job = *static_cast<ExtractJob*>(param);
+    job.stats.progress = &job.progress;
+    job.ok = ExtractEntries(job.archive.c_str(), job.output.c_str(), job.chosen, job.threads, job.stats);
+    job.finished = true;
+    PostMessageW(window, WM_EXTRACT_DONE, 0, 0);
+    return 0;
+}
+
+void StartExtract() {
+    if (running || contentsPath.empty()) return;
+    size_t picked = 0;
+    for (size_t i = 0; i < contentsChosen.size(); i++) picked += contentsChosen[i] ? 1 : 0;
+    if (picked == 0) return;
+
+    std::wstring parent = PickFolder();
+    if (parent.empty()) return;
+    if (parent.back() != L'\\') parent += L'\\';
+    std::wstring base = contentsPath.substr(contentsPath.find_last_of(L'\\') + 1);
+    size_t dot = base.find_last_of(L'.');
+    if (dot != std::wstring::npos && dot > 0) base.resize(dot);
+
+    auto job = std::make_unique<ExtractJob>();
+    job->archive = contentsPath;
+    job->output = FreeName(parent + base);          // a new folder, never an existing one
+    job->chosen = contentsChosen;
+    job->threads = threadCount;
+    extractJob = std::move(job);
+
+    for (auto& item : items) item->inBatch = false;
+    running = true;
+    message = L"Extracting into " + extractJob->output;
+    QueryPerformanceCounter(&startTime);
+    extractThread = CreateThread(nullptr, 0, ExtractMain, extractJob.get(), 0, nullptr);
+    if (!extractThread) {
+        running = false;
+        message = L"Could not start the extraction.";
+        return;
+    }
+    SetTimer(window, 1, 40, nullptr);
+}
+
+void FinishExtract() {
+    if (extractThread) {
+        WaitForSingleObject(extractThread, INFINITE);
+        CloseHandle(extractThread);
+        extractThread = nullptr;
+    }
+    QueryPerformanceCounter(&endTime);
+    running = false;
+    KillTimer(window, 1);
+    SetWindowTextW(window, TITLE);
+    if (extractJob && extractJob->ok) {
+        message = L"Extracted " + std::to_wstring(extractJob->stats.files) + L" file(s) to " +
+                  extractJob->output;
+        ShowInFolder(extractJob->output);
+    } else {
+        message = L"Extraction failed: " + Widen(RecentError());
+    }
+    Refresh();
 }
 
 // Which item is under the mouse, or -1
@@ -509,6 +677,7 @@ void ContextMenu(int x, int y) {
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, flag(!running && (IsBmp(item->path) || IsImageOutput(item->path))),
                 ID_PREVIEW, L"Preview image");
+    AppendMenuW(menu, flag(!running && IsArchiveFile(item->path)), ID_BROWSE, L"Browse contents");
     AppendMenuW(menu, MF_STRING, ID_SHOW, L"Show in folder");
     AppendMenuW(menu, flag(hasResult), ID_SHOW_RESULT, L"Show result in folder");
     AppendMenuW(menu, flag(hasResult), ID_ADD_RESULT, L"Add result to list");
@@ -520,7 +689,8 @@ void ContextMenu(int x, int y) {
     int choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, window, nullptr);
     DestroyMenu(menu);
 
-    if (choice == ID_PREVIEW) {
+    if (choice == ID_BROWSE) Browse(item->path);
+    else if (choice == ID_PREVIEW) {
         if (!ShowPreview(window, item->path)) message = L"Cannot preview this image.";
     }
     else if (choice == ID_SHOW) ShowInFolder(item->path);
@@ -577,6 +747,36 @@ void DrawCross(HDC dc, int x, int y, bool rowHover) {
     LineTo(dc, x + a, y + b);
     SelectObject(dc, old);
     DeleteObject(pen);
+}
+
+void DrawContents(HDC dc, const RECT& view) {
+    int left = view.left + S(14), right = view.right - S(14);
+    if (contentsPath.empty()) {
+        Label(dc, view.left, view.top, view.right - view.left, view.bottom - view.top,
+              L"Right-click a .alifz file in the Files tab and choose Browse contents", MUTED, DT_CENTER);
+        return;
+    }
+    Label(dc, left, view.top + S(6), right - left, S(22),
+          contentsPath + L"   -   " + std::to_wstring(contents.size()) + L" items", TEXT);
+    int top = view.top + S(34), row = S(24);
+    int visible = (view.bottom - top) / row;
+    int count = static_cast<int>(contents.size());
+    if (contentScroll > count - visible) contentScroll = count - visible;
+    if (contentScroll < 0) contentScroll = 0;
+    for (int i = contentScroll; i < count && i < contentScroll + visible; i++) {
+        const Entry& entry = contents[i];
+        int y = top + (i - contentScroll) * row;
+        if (contentsChosen[i]) Fill(dc, view.left, y, view.right - view.left, row, CHOSEN);
+        Fill(dc, left, y + S(5), S(14), S(14), MUTED);
+        Fill(dc, left + S(2), y + S(7), S(10), S(10), contentsChosen[i] ? ACCENT : PANEL);
+        Label(dc, left + S(26), y, right - left - S(150), row, entry.path, entry.isFolder ? ACCENT : TEXT);
+        Label(dc, right - S(110), y, S(110), row, entry.isFolder ? L"Folder" : SizeText(entry.size),
+              MUTED, DT_RIGHT);
+    }
+    if (count > visible && visible > 0) {                    // scroll position
+        int track = view.bottom - top;
+        Fill(dc, view.right - S(8), top + track * contentScroll / count, S(4), track * visible / count, MUTED);
+    }
 }
 
 void Paint(HDC dc, int width, int height) {
@@ -662,7 +862,8 @@ void Paint(HDC dc, int width, int height) {
                 if (item->inBatch) shown.push_back({item->path, &item->progress});
             DrawThreadView(dc, view, dpi, shown, viewed);
         } else {
-            DrawBenchmarkView(dc, view, dpi);
+            if (tab == ID_TAB_CONTENTS) DrawContents(dc, view);
+            else DrawBenchmarkView(dc, view, dpi);
         }
     }
 
@@ -682,6 +883,12 @@ void Paint(HDC dc, int width, int height) {
         }
     }
 
+    if (extractJob) {                       // an extraction shows in the summary too
+        done += extractJob->progress.done;
+        total += extractJob->progress.total;
+        members++;
+        if (extractJob->finished) finished++;
+    }
     double seconds = 0;
     if (members) {
         LARGE_INTEGER now = endTime, frequency;
@@ -741,6 +948,9 @@ void Layout(int width, int height) {
     Place(ID_TAB_BENCH, S(248), S(104), S(110), S(32));
     Place(ID_BENCH, width - S(180), S(104), S(160), S(32));
     Place(ID_ASSOC, S(480), S(60), S(140), S(34));
+    Place(ID_TAB_CONTENTS, S(362), S(104), S(110), S(32));
+    Place(ID_CSELECT, width - S(380), S(104), S(170), S(32));
+    Place(ID_EXTRACT, width - S(200), S(104), S(180), S(32));
     Place(ID_ADD_FILES, S(20), S(60), S(110), S(34));
     Place(ID_ADD_FOLDER, S(140), S(60), S(110), S(34));
     Place(ID_REMOVE, S(260), S(60), S(110), S(34));
@@ -778,6 +988,9 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         CreateButton(L"Benchmark", ID_TAB_BENCH);
         CreateButton(L"Run Benchmark", ID_BENCH);
         CreateButton(L"Link file types", ID_ASSOC);
+        CreateButton(L"Contents", ID_TAB_CONTENTS);
+        CreateButton(L"Select all", ID_CSELECT);
+        CreateButton(L"Extract selected", ID_EXTRACT);
         DragAcceptFiles(hwnd, TRUE);
         Refresh();
         return 0;
@@ -803,6 +1016,14 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case ID_COMPRESS:   StartBatch(true); break;
         case ID_DECOMPRESS: StartBatch(false); break;
         case ID_BENCH:      StartBench(); break;
+        case ID_EXTRACT:    StartExtract(); break;
+        case ID_CSELECT: {
+            size_t n = 0;
+            for (size_t i = 0; i < contentsChosen.size(); i++) n += contentsChosen[i] ? 1 : 0;
+            bool value = n < contentsChosen.size();
+            for (size_t i = 0; i < contentsChosen.size(); i++) contentsChosen[i] = value;
+            break;
+        }
         case ID_ASSOC: {
             bool enable = !IsAssociated();
             bool ok = SetAssociation(enable);
@@ -814,8 +1035,9 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case ID_TAB_FILES:
         case ID_TAB_THREADS:
         case ID_TAB_BENCH:
+        case ID_TAB_CONTENTS:
             tab = LOWORD(wParam);
-            for (int id = ID_TAB_FILES; id <= ID_TAB_BENCH; id++)
+            for (int id = ID_TAB_FILES; id <= ID_TAB_CONTENTS; id++)
                 InvalidateRect(GetDlgItem(hwnd, id), nullptr, FALSE);
             break;
         }
@@ -837,6 +1059,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_LBUTTONDOWN:
         if (tab == ID_TAB_FILES) Click(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
         else if (tab == ID_TAB_THREADS) viewed++;
+        else if (tab == ID_TAB_CONTENTS) ContentsClick(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
         Refresh();
         return 0;
     case WM_LBUTTONDBLCLK: {
@@ -879,7 +1102,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         Refresh();
         return 0;
     case WM_MOUSEWHEEL:
-        scroll += GET_WHEEL_DELTA_WPARAM(wParam) > 0 ? -1 : 1;
+        if (tab == ID_TAB_CONTENTS) contentScroll += GET_WHEEL_DELTA_WPARAM(wParam) > 0 ? -3 : 3;
+        else scroll += GET_WHEEL_DELTA_WPARAM(wParam) > 0 ? -1 : 1;
         hover = -1;
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
@@ -888,6 +1112,9 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     case WM_BATCH_DONE:
         FinishBatch();
+        return 0;
+    case WM_EXTRACT_DONE:
+        FinishExtract();
         return 0;
     case WM_BENCH_UPDATE:
         if (wParam == 1) FinishBench();
