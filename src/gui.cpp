@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <shobjidl.h>
 #include <dwmapi.h>
 #include <atomic>
@@ -18,7 +19,7 @@ namespace {
 
 enum Id { ID_ADD_FILES = 100, ID_ADD_FOLDER, ID_REMOVE, ID_CLEAR, ID_FEWER, ID_MORE,
           ID_COMPRESS, ID_DECOMPRESS, ID_SHOW, ID_SHOW_RESULT, ID_ADD_RESULT,
-          ID_TAB_FILES, ID_TAB_THREADS, ID_TAB_BENCH, ID_BENCH, ID_PREVIEW };
+          ID_TAB_FILES, ID_TAB_THREADS, ID_TAB_BENCH, ID_BENCH, ID_PREVIEW, ID_ASSOC };
 enum ItemState { IDLE, WAITING, RUNNING, DONE, FAILED };
 
 const UINT     WM_BATCH_DONE = WM_APP + 1;
@@ -233,6 +234,52 @@ Item* BenchTarget() {
     return list.empty() ? nullptr : list[0];
 }
 
+// Windows file types: extension, ProgID, description
+const wchar_t* const KINDS[][3] = {
+    {L".alifz", L"AlifCompressor.Archive", L"Alif compressed archive"},
+    {L".alifp", L"AlifCompressor.Image",   L"Alif compressed image"}};
+
+std::wstring ExePath() {
+    wchar_t path[MAX_PATH * 2];
+    DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH * 2);
+    return std::wstring(path, length);
+}
+
+bool SetKey(const std::wstring& key, const std::wstring& value) {
+    return RegSetKeyValueW(HKEY_CURRENT_USER, key.c_str(), nullptr, REG_SZ, value.c_str(),
+                           static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+}
+
+bool IsAssociated() {
+    wchar_t value[1024];
+    DWORD size = sizeof(value);
+    if (RegGetValueW(HKEY_CURRENT_USER,
+                     L"Software\\Classes\\AlifCompressor.Archive\\shell\\open\\command",
+                     nullptr, RRF_RT_REG_SZ, nullptr, value, &size) != ERROR_SUCCESS)
+        return false;
+    return _wcsicmp(value, (L"\"" + ExePath() + L"\" \"%1\"").c_str()) == 0;
+}
+
+// Writes or removes the keys under HKEY_CURRENT_USER (no administrator rights needed)
+bool SetAssociation(bool enable) {
+    bool ok = true;
+    std::wstring exe = ExePath();
+    for (const auto& kind : KINDS) {
+        std::wstring ext = std::wstring(L"Software\\Classes\\") + kind[0];
+        std::wstring id = std::wstring(L"Software\\Classes\\") + kind[1];
+        if (enable) {
+            ok = SetKey(ext, kind[1]) && SetKey(id, kind[2]) &&
+                 SetKey(id + L"\\DefaultIcon", L"\"" + exe + L"\",0") &&
+                 SetKey(id + L"\\shell\\open\\command", L"\"" + exe + L"\" \"%1\"") && ok;
+        } else {
+            RegDeleteTreeW(HKEY_CURRENT_USER, ext.c_str());
+            RegDeleteTreeW(HKEY_CURRENT_USER, id.c_str());
+        }
+    }
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    return ok;
+}
+
 // Button labels and states follow the current selection
 void Refresh() {
     int selected = SelectedCount();
@@ -245,6 +292,7 @@ void Refresh() {
     SetButton(ID_COMPRESS, L"Compress (" + std::to_wstring(pack) + L")", !running && pack > 0);
     SetButton(ID_DECOMPRESS, L"Decompress (" + std::to_wstring(unpack) + L")", !running && unpack > 0);
     SetButton(ID_BENCH, L"Run Benchmark", !running && BenchTarget() != nullptr);
+    SetButton(ID_ASSOC, IsAssociated() ? L"Unlink file types" : L"Link file types", !running);
     ShowWindow(GetDlgItem(window, ID_BENCH), tab == ID_TAB_BENCH ? SW_SHOW : SW_HIDE);
     InvalidateRect(window, nullptr, FALSE);
 }
@@ -692,6 +740,7 @@ void Layout(int width, int height) {
     Place(ID_TAB_THREADS, S(134), S(104), S(110), S(32));
     Place(ID_TAB_BENCH, S(248), S(104), S(110), S(32));
     Place(ID_BENCH, width - S(180), S(104), S(160), S(32));
+    Place(ID_ASSOC, S(480), S(60), S(140), S(34));
     Place(ID_ADD_FILES, S(20), S(60), S(110), S(34));
     Place(ID_ADD_FOLDER, S(140), S(60), S(110), S(34));
     Place(ID_REMOVE, S(260), S(60), S(110), S(34));
@@ -728,6 +777,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         CreateButton(L"Threads", ID_TAB_THREADS);
         CreateButton(L"Benchmark", ID_TAB_BENCH);
         CreateButton(L"Run Benchmark", ID_BENCH);
+        CreateButton(L"Link file types", ID_ASSOC);
         DragAcceptFiles(hwnd, TRUE);
         Refresh();
         return 0;
@@ -753,6 +803,14 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case ID_COMPRESS:   StartBatch(true); break;
         case ID_DECOMPRESS: StartBatch(false); break;
         case ID_BENCH:      StartBench(); break;
+        case ID_ASSOC: {
+            bool enable = !IsAssociated();
+            bool ok = SetAssociation(enable);
+            message = !ok ? L"Could not change file types."
+                    : enable ? L"Linked. Double-click a .alifz or .alifp file to open it here."
+                             : L"File types unlinked.";
+            break;
+        }
         case ID_TAB_FILES:
         case ID_TAB_THREADS:
         case ID_TAB_BENCH:
@@ -892,6 +950,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     type.hCursor = LoadCursor(nullptr, IDC_ARROW);
     type.hbrBackground = backBrush;
     type.lpszClassName = L"AlifCompressor";
+    type.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(1));
     RegisterClassW(&type);
 
     HWND created = CreateWindowW(type.lpszClassName, TITLE,
@@ -902,6 +961,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     BOOL dark = TRUE;
     DwmSetWindowAttribute(created, 20, &dark, sizeof(dark));   // dark title bar
     ShowWindow(created, show);
+
+    int argc = 0;                                  // files given on the command line
+    wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argv) {
+        for (int i = 1; i < argc; i++) AddItem(argv[i]);
+        LocalFree(argv);
+        if (argc > 1) Refresh();
+    }
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {

@@ -18,7 +18,12 @@ if errorlevel 1 (
 )
 echo BUILD OK
 
-cl /nologo /EHsc /W4 /O2 /std:c++17 /DUNICODE /D_UNICODE /Iinclude src\gui.cpp src\views.cpp src\preview.cpp src\image.cpp src\compressor.cpp src\pipeline.cpp src\io.cpp src\archive.cpp Cabinet.lib user32.lib gdi32.lib ole32.lib shell32.lib dwmapi.lib uuid.lib /Fobuild\ /Febuild\alifz_gui.exe /link /SUBSYSTEM:WINDOWS
+rc /nologo /fo build\app.res app.rc
+if errorlevel 1 (
+    echo ICON BUILD FAILED
+    exit /b 1
+)
+cl /nologo /EHsc /W4 /O2 /std:c++17 /DUNICODE /D_UNICODE /Iinclude src\gui.cpp src\views.cpp src\preview.cpp src\image.cpp src\compressor.cpp src\pipeline.cpp src\io.cpp src\archive.cpp build\app.res Cabinet.lib advapi32.lib user32.lib gdi32.lib ole32.lib shell32.lib dwmapi.lib uuid.lib /Fobuild\ /Febuild\alifz_gui.exe /link /SUBSYSTEM:WINDOWS
 if errorlevel 1 (
     echo GUI BUILD FAILED
     exit /b 1
