@@ -33,11 +33,10 @@ function New-IconImage([int]$size) {
     # page with a folded corner
     $g.FillPolygon($white, [System.Drawing.PointF[]]@((& $P 76 72), (& $P 152 72), (& $P 180 100), (& $P 180 184), (& $P 76 184)))
     $g.FillPolygon($fold, [System.Drawing.PointF[]]@((& $P 152 72), (& $P 152 100), (& $P 180 100)))
-    # the letter A on the page
-    $font = New-Object System.Drawing.Font("Segoe UI", [single](88 * $s), [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)
-    $format = New-Object System.Drawing.StringFormat
-    $format.Alignment = 'Center'; $format.LineAlignment = 'Center'
-    $g.DrawString("A", $font, $hill, (New-Object System.Drawing.RectangleF([single](76 * $s), [single](92 * $s), [single](104 * $s), [single](92 * $s))), $format)    # two arrows squeezing the page
+    # the letter A, drawn as shapes so it is centred at every size
+    $g.FillPolygon($hill, [System.Drawing.PointF[]]@((& $P 97 163), (& $P 114 163), (& $P 136.5 93), (& $P 119.5 93)))
+    $g.FillPolygon($hill, [System.Drawing.PointF[]]@((& $P 159 163), (& $P 142 163), (& $P 119.5 93), (& $P 136.5 93)))
+    $g.FillRectangle($hill, [single](107 * $s), [single](135 * $s), [single](42 * $s), [single](12 * $s))    # two arrows squeezing the page
     $g.FillPolygon($white, [System.Drawing.PointF[]]@((& $P 100 34), (& $P 156 34), (& $P 128 62)))
     $g.FillPolygon($mint,  [System.Drawing.PointF[]]@((& $P 100 222), (& $P 156 222), (& $P 128 194)))
     $g.Dispose()
