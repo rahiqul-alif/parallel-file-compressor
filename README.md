@@ -99,7 +99,7 @@ Requirements: Windows 10 or 11 and Visual Studio Build Tools with the C++ worklo
 .\build.bat
 ```
 
-This creates `build\alifz.exe` (command line) and `build\alifz_gui.exe` (window).
+This creates `build\alifz.exe` (command line) and `build\ParallelFileCompressor.exe` (window).
 
 ## Use
 
