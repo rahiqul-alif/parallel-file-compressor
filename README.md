@@ -91,6 +91,8 @@ On this image `.alifp` is about 13.9% smaller than `.alifz`. The gain depends on
 
 ![Benchmark tab](docs/screenshots/benchmark.png)
 
+*The window benchmark above shows 7.39x because it is a separate run on the same PC; the table uses the command-line script (7.65x). Small differences between runs are normal.*
+
 ## Build
 
 Requirements: Windows 10 or 11 and Visual Studio Build Tools with the C++ workload (tested with Visual Studio 2026 Build Tools).
