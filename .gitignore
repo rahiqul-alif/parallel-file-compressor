@@ -6,4 +6,5 @@
 build/
 test_data/
 *.alifz
+*.alifp
 .vscode/
