@@ -95,13 +95,37 @@ On this image `.alifp` is about 13.9% smaller than `.alifz`. The gain depends on
 
 ## Build
 
-Requirements: Windows 10 or 11 and Visual Studio Build Tools with the C++ workload (tested with Visual Studio 2026 Build Tools).
+### Requirements
+
+- Windows 10 or 11 (64-bit).
+- **Visual Studio Build Tools** with the **Desktop development with C++** workload. It includes the C++ compiler (`cl`), the resource compiler (`rc`) and the Windows SDK. Download it from the Visual Studio website; the full Visual Studio is not needed. Tested with Visual Studio 2026 Build Tools (MSVC x64).
+- **Git** to clone the repository, or use **Code > Download ZIP** on GitHub.
+- No other packages: the program uses only Windows' own libraries, so there is nothing to install with a package manager.
+- To run the tests: Windows PowerShell, which is already part of Windows.
+
+### Steps
 
 ```powershell
+git clone https://github.com/rahiqul-alif/parallel-file-compressor.git
+cd parallel-file-compressor
 .\build.bat
 ```
 
-This creates `build\alifz.exe` (command line) and `build\ParallelFileCompressor.exe` (window).
+`build.bat` finds the Build Tools by itself, so a normal PowerShell window is enough. Expected output: `BUILD OK` and `GUI BUILD OK`. This creates `build\alifz.exe` (command line) and `build\ParallelFileCompressor.exe` (window).
+
+## Project structure
+
+```text
+include/      header files
+src/          engine, GUI, image mode, extraction
+tests/        5 test scripts (51 checks) and a setup check
+benchmarks/   benchmark scripts and CSV results
+tools/        icon generator
+assets/       app icon
+docs/         README screenshots
+app.rc        icon and version information
+build.bat     builds both programs
+```
 
 ## Use
 
